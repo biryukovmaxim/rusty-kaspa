@@ -672,7 +672,7 @@ impl<
 #[allow(clippy::arc_with_non_send_sync)]
 mod tests {
     use super::*;
-    use crate::model::stores::conflict_zone_coloring::DbConflictZoneColoringStore;
+    use crate::model::stores::conflict_zone_coloring::{DbConflictZoneColoringStore, PrunedRegistration};
     use crate::model::stores::{
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
@@ -1378,7 +1378,7 @@ mod tests {
             unimplemented!()
         }
 
-        fn delete_rooted_range(&self, _batch: &mut rocksdb::WriteBatch, _hash: Hash) -> Result<u32, StoreError> {
+        fn delete_rooted_range(&self, _batch: &mut rocksdb::WriteBatch, _hash: Hash) -> Result<Vec<PrunedRegistration>, StoreError> {
             unimplemented!()
         }
     }
