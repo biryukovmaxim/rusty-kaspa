@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use kaspa_consensus_core::{BlockHashSet, KType};
 use kaspa_hashes::Hash;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use crate::{
     model::{
@@ -38,7 +38,7 @@ pub struct TieBreakContext<'a> {
     pub conflict_genesis: Hash,
     /// All tips of the DAG (parents of the virtual block).
     pub all_tips: &'a [Hash],
-    /// The tied subgroups — each subgroup is a slice of tip hashes that agree on a common chain ancestor above the conflict genesis.
+    /// The tied subgroups: each subgroup is a slice of tip hashes that agree on a common chain ancestor above the conflict genesis.
     pub subgroups: &'a [GroupMetadata],
     /// The mutual rank `k` shared by all tied subgroups.
     pub k: KType,
@@ -69,7 +69,7 @@ pub struct DagknightTieBreaker<
     /// The consensus-wide UMC tree facade: the committed fills here publish
     /// states under ids drawn from the same image the coloring registrations
     /// reserve from.
-    pub tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+    pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 }
 
 impl<
@@ -84,7 +84,7 @@ impl<
         headers_store: Arc<O>,
         relations_store: Arc<RwLock<D>>,
         reachability_service: MTReachabilityService<R>,
-        tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     ) -> Self {
         Self { coloring_store, headers_store, relations_store, reachability_service, tree_store }
     }
@@ -114,7 +114,7 @@ impl<
 
         conflict_zone_manager.fill_zone_data(all_tips);
 
-        // Run k-colouring with free search — no custom selected parent is passed,
+        // Run k-colouring with free search: no custom selected parent is passed,
         // so the manager freely selects from all parents.
         let virtual_cd: ColoringData = conflict_zone_manager.k_colouring(all_tips, k, None);
 
@@ -579,7 +579,7 @@ mod tests {
     }
 
     /// Verifies that `tie_break` is invariant to the order of subgroups in the
-    /// input — the winning *subgroup content* must be the same even if the index differs.
+    /// input: the winning *subgroup content* must be the same even if the index differs.
     #[test]
     fn test_tie_break_subgroup_ordering_invariance() {
         let dag = TestDag::new();
