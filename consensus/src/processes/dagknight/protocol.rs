@@ -4,11 +4,11 @@ use itertools::Itertools;
 use kaspa_consensus_core::{BlockHashMap, BlockHashSet, KType};
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 #[cfg(feature = "baseline-debugging")]
 use crate::processes::dagknight::umc_baseline::BaselineUmcVoter;
-use crate::processes::dagknight::umc_voting::{UmcVoter, UmcVotingContext};
+use crate::processes::dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext};
 
 use crate::{
     model::{
@@ -29,6 +29,7 @@ use crate::{
             tie_breaking::{DagknightTieBreaker, TieBreakContext, TieBreaker},
             umc_cascade::SegmentTreeUmcVoter,
             umc_cascade_persistence::{UmcCascadeStore, UmcCascadeStoreReader},
+            umc_tree::UmcTreeStores,
             umc_voting::CascadeResult,
         },
         ghostdag::ordering::SortableBlock,
@@ -100,6 +101,7 @@ pub struct DagknightExecutor<
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub umc_persistence_store: Arc<E>,
+    pub umc_tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
     pub reachability_service: MTReachabilityService<R>,
     pub counters: Arc<DagknightCounters>,
 }
@@ -277,6 +279,7 @@ impl<
             self.headers_store.clone(),
             self.relations_store.clone(),
             self.reachability_service.clone(),
+            self.umc_tree_store.clone(),
         )
         .tie_break(&TieBreakContext { conflict_genesis, all_tips, subgroups, k: mutual_k });
 
@@ -312,6 +315,7 @@ impl<
                 self.headers_store.clone(),
                 relations_service,
                 reachability_service.clone(),
+                self.umc_tree_store.clone(),
             );
 
             // This fill will color from bottom-up, starting from last known tips (if any, else starting from CG).
@@ -658,6 +662,7 @@ mod tests {
     use crate::model::stores::ghostdag::{GhostdagStore, GhostdagStoreReader};
     use crate::model::stores::headers::MemoryHeaderStore;
     use crate::processes::dagknight::umc_cascade_persistence::MemoryUmcCascadeStore;
+    use crate::processes::dagknight::umc_tree::test_support::test_facade;
     use crate::processes::ghostdag::protocol::GhostdagManager;
     use crate::processes::reachability::tests::r#gen::generate_complex_dag;
     use crate::{
@@ -726,6 +731,7 @@ mod tests {
 
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
 
+        let (_lt, tree_store) = test_facade();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -734,6 +740,7 @@ mod tests {
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
             umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+            umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
         builder.init();
@@ -931,6 +938,7 @@ mod tests {
 
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
 
+        let (_lt, tree_store) = test_facade();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -939,6 +947,7 @@ mod tests {
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
             umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+            umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
         builder.init();
@@ -1012,6 +1021,7 @@ mod tests {
 
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
 
+        let (_lt, tree_store) = test_facade();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -1020,6 +1030,7 @@ mod tests {
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
             umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+            umc_tree_store: tree_store,
         };
 
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
@@ -1129,6 +1140,7 @@ mod tests {
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let (_lt, tree_store) = test_facade();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
@@ -1137,6 +1149,7 @@ mod tests {
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
             umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+            umc_tree_store: tree_store,
         };
 
         // Two identical parents: [T1, T1]
@@ -1180,6 +1193,7 @@ mod tests {
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let (_lt, tree_store) = test_facade();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
@@ -1188,6 +1202,7 @@ mod tests {
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
             umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+            umc_tree_store: tree_store,
         };
 
         // Three parents where first two are identical: [T1, T1, T2]
