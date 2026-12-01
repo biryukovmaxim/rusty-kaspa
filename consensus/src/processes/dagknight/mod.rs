@@ -48,7 +48,7 @@ impl DagknightCounters {
     }
 
     /// Record voting performance statistics from a single vote.
-    pub fn record_cascade_stats(&self, voting_blocks: u64) {
+    pub fn record_vote_stats(&self, voting_blocks: u64) {
         self.total_calls.fetch_add(1, Ordering::Relaxed);
         self.total_voting_blocks.fetch_add(voting_blocks, Ordering::Relaxed);
     }
