@@ -15,7 +15,7 @@ use crate::{
         },
     },
     processes::{
-        dagknight::{GroupMetadata, manager::ConflictZoneManager},
+        dagknight::{GroupMetadata, manager::ConflictZoneManager, umc_tree::UmcTreeStores, umc_voting::SignedWork},
         ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
     },
@@ -38,7 +38,7 @@ pub struct TieBreakContext<'a> {
     pub conflict_genesis: Hash,
     /// All tips of the DAG (parents of the virtual block).
     pub all_tips: &'a [Hash],
-    /// The tied subgroups — each subgroup is a slice of tip hashes that agree on a common chain ancestor above the conflict genesis.
+    /// The tied subgroups: each subgroup is a slice of tip hashes that agree on a common chain ancestor above the conflict genesis.
     pub subgroups: &'a [GroupMetadata],
     /// The mutual rank `k` shared by all tied subgroups.
     pub k: KType,
@@ -66,6 +66,8 @@ pub struct DagknightTieBreaker<
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub reachability_service: MTReachabilityService<R>,
+    /// The consensus-wide UMC tree facade.
+    pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 }
 
 impl<
@@ -80,8 +82,9 @@ impl<
         headers_store: Arc<O>,
         relations_store: Arc<RwLock<D>>,
         reachability_service: MTReachabilityService<R>,
+        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     ) -> Self {
-        Self { coloring_store, headers_store, relations_store, reachability_service }
+        Self { coloring_store, headers_store, relations_store, reachability_service, tree_store }
     }
 
     /// Computes the free-search k-colouring reference cluster.
@@ -104,11 +107,12 @@ impl<
             relations_service,
             reachability_service.clone(),
             true, // free_search = true
+            self.tree_store.clone(),
         );
 
         conflict_zone_manager.fill_zone_data(all_tips);
 
-        // Run k-colouring with free search — no custom selected parent is passed,
+        // Run k-colouring with free search: no custom selected parent is passed,
         // so the manager freely selects from all parents.
         let virtual_cd: ColoringData = conflict_zone_manager.k_colouring(all_tips, k, None);
 
@@ -162,6 +166,7 @@ impl<
             relations_service,
             reachability_service.clone(),
             false, // free_search = false (committed)
+            self.tree_store.clone(),
         );
 
         // A single CG-scoped fill over all tips colors the whole zone
@@ -283,8 +288,10 @@ mod tests {
             conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore,
             reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
         },
+        processes::dagknight::umc_tree::test_support::test_facade,
         processes::reachability::tests::{DagBlock, DagBuilder},
     };
+    use kaspa_database::utils::DbLifetime;
 
     /// Shared test DAG used by all tie_breaking tests.
     ///
@@ -314,6 +321,9 @@ mod tests {
         pub hash_x: Hash,
         pub tie_breaker:
             DagknightTieBreaker<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
+        /// Keeps the tree facade's database alive for the fixture's lifetime;
+        /// declared last so it drops after the tie breaker.
+        pub _lt: DbLifetime,
     }
 
     impl TestDag {
@@ -360,10 +370,16 @@ mod tests {
             }
 
             let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-            let tie_breaker =
-                DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+            let (lt, tree_store) = test_facade();
+            let tie_breaker = DagknightTieBreaker::new(
+                coloring_store,
+                headers_store,
+                Arc::new(RwLock::new(relations_store)),
+                reachability_service,
+                tree_store,
+            );
 
-            Self { hash_a, hash_b, hash_c, hash_d, hash_z, hash_y, hash_x, tie_breaker }
+            Self { _lt: lt, hash_a, hash_b, hash_c, hash_d, hash_z, hash_y, hash_x, tie_breaker }
         }
     }
 
@@ -496,8 +512,14 @@ mod tests {
         }
 
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+        let (_lt, tree_store) = test_facade();
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+            tree_store,
+        );
 
         // Chain 2: [X, Y, Z, A] (right side, towards genesis)
         let chain_right = vec![hash_x, hash_y, hash_z, hash_a];
@@ -555,7 +577,7 @@ mod tests {
     }
 
     /// Verifies that `tie_break` is invariant to the order of subgroups in the
-    /// input — the winning *subgroup content* must be the same even if the index differs.
+    /// input: the winning *subgroup content* must be the same even if the index differs.
     #[test]
     fn test_tie_break_subgroup_ordering_invariance() {
         let dag = TestDag::new();

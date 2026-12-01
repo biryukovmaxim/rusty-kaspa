@@ -1,14 +1,9 @@
 //! RocksDB-backed store of published UMC tree records, partitioned by k via key
 //! prefixes.
 //!
-//! Values are the fixed-layout zerocopy wire structs of `records.rs`: node
-//! records and metadata encode/decode through `encode_node`/`decode_node` and
-//! friends, and decode failures carry the key coordinates. Point reads decode a
-//! missing key to `None`; newest-first queries use raw iterators with the same
-//! seek keys as the memory level. Publication commits node puts and the
-//! metadata put, keyed by the state's caller-chosen version, as one atomic
-//! `WriteBatch`, guarded by the already-published check; neither registration
-//! nor id resolution happens here.
+//! Decode failures carry the key coordinates and a missing key reads as `None`.
+//! Publication commits one version as a single atomic batch; neither
+//! registration nor id resolution happens here.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -17,7 +12,7 @@ use rocksdb::WriteBatch;
 use zerocopy::{FromBytes, IntoBytes};
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreError, StoreResult, VersionMap, VersionNamespaces};
+use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreError, StoreResult, VersionMap};
 use kaspa_database::registry::DatabaseStorePrefixes;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
@@ -28,12 +23,14 @@ use super::records::{
 };
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
-/// RocksDB-backed store of published UMC tree records, partitioned by k via key
-/// prefixes.
-///
-/// Generic callers need `T`/`S` to round-trip through the wire encoding; the
-/// store keeps only prefixes and the anchor map (entries, cache and id counter)
-/// besides the database handle.
+/// Entry-cache capacity of the shared conflict-zone version map (the anchor
+/// index), sized with the neighboring 256-class caches: registrations arrive
+/// one per inserted conflict, so recent ones stay cached while older entries
+/// fall back to the database.
+pub(crate) const ANCHOR_CACHE_ENTRIES: usize = 256;
+
+/// RocksDB-backed store of published UMC tree records, sharing the database
+/// handle and anchor map of the owning consensus stores.
 pub struct DbUmcTreeStore<T, S> {
     /// Database handle shared with the owning consensus stores.
     db: Arc<DB>,
@@ -41,10 +38,9 @@ pub struct DbUmcTreeStore<T, S> {
     pub(crate) node_prefix: u8,
     /// Key prefix byte of the version-metadata namespace.
     pub(crate) version_prefix: u8,
-    /// Anchor map this store reads registrations from; its cache is sized by
-    /// `new`. Read-only in production (resolve): reservations belong to the
-    /// coloring store's map, and two live images over these namespaces must
-    /// never both reserve.
+    /// Anchor map this store reads registrations from and reserves transient
+    /// vote ids against. Two live images over these namespaces must never
+    /// both reserve.
     pub(crate) anchors: VersionMap<ConflictZoneColoringKey>,
     /// Placeholder tying the generic parameters to the store type. Uses a
     /// function pointer so the store owns no `T`/`S`: no drop glue and no
@@ -53,32 +49,31 @@ pub struct DbUmcTreeStore<T, S> {
 }
 
 impl<T, S> DbUmcTreeStore<T, S> {
-    /// Store over `db` with the UMC tree's node and version prefixes, and an
-    /// anchor map over the conflict-zone registry namespaces caching at most
-    /// `anchor_capacity` entries.
-    pub fn new(db: Arc<DB>, anchor_capacity: usize) -> Self {
+    /// Store over `db` with the UMC tree's node and version prefixes, reading
+    /// registrations from the shared conflict-zone version map `anchors`.
+    pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>) -> Self {
         Self {
-            anchors: VersionMap::new(
-                db.clone(),
-                VersionNamespaces {
-                    entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                    counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-                },
-                anchor_capacity,
-            ),
             db,
+            anchors,
             node_prefix: DatabaseStorePrefixes::DagKnightUmcNodes.into(),
             version_prefix: DatabaseStorePrefixes::DagKnightUmcVersions.into(),
             marker: PhantomData,
         }
+    }
+
+    /// Test hook: deletes the metadata record of `(k, version)`; the id then
+    /// reads as never published while its registration and node records stand.
+    #[cfg(test)]
+    pub(crate) fn erase_state_metadata(&self, k: KType, version: u64) -> StoreResult<()> {
+        self.db.delete(VersionKey::new(self.version_prefix, k, version)).map_err(StoreError::DbError)
     }
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
     /// Commit one publication atomically: node puts and the metadata put,
     /// keyed by the state's `version`, in a single `WriteBatch`. An id that
-    /// already names a published state of this `k` is `KeyAlreadyExists` before
-    /// anything is written — the one-publish-per-id edge guard.
+    /// already names a published state of this `k` is `KeyAlreadyExists` with
+    /// nothing written.
     pub(crate) fn commit_publish(&self, k: KType, publish: &PublishedVersion<T, S>) -> StoreResult<u64> {
         if self.metadata(k, publish.version)?.is_some() {
             return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", publish.version)));
@@ -182,7 +177,11 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
         self.anchors.allocate()
     }
 
-    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
+    fn reserve_transient_id(&self) -> StoreResult<u64> {
+        self.anchors.reserve()
+    }
+
+    fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
         self.commit_publish(k, &publish)
     }
 }
@@ -194,16 +193,29 @@ mod tests {
 
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{ConnBuilder, DbKey};
+    use kaspa_database::prelude::{ConnBuilder, DbKey, VersionNamespaces};
 
     use super::super::records::LeafScore;
     use super::super::test_support::{AnchorInput, anchor_key};
 
     type Store = DbUmcTreeStore<u64, i64>;
 
+    /// Version map over `db` with the conflict-zone namespaces, caching at
+    /// most `anchors` entries.
+    fn version_map(db: Arc<DB>, anchors: usize) -> VersionMap<ConflictZoneColoringKey> {
+        VersionMap::new(
+            db,
+            VersionNamespaces {
+                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
+                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
+            },
+            anchors,
+        )
+    }
+
     fn make_store() -> (kaspa_database::utils::DbLifetime, Store) {
         let (lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        (lifetime, Store::new(db, 0))
+        (lifetime, Store::new(db.clone(), version_map(db, 0)))
     }
 
     /// One published leaf plus an internal root carrying a pending addition,
@@ -237,7 +249,7 @@ mod tests {
     /// traversal methods.
     #[test]
     fn put_get_roundtrip() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let version = store.allocate().unwrap();
         assert_eq!(version, 0, "the first allocation takes the first id");
         assert_eq!(store.publish(0, sample_version(version, 42)).unwrap(), version);
@@ -256,7 +268,7 @@ mod tests {
     /// latest_node returns the newest record of a coordinate; older versions stay readable.
     #[test]
     fn latest_node_newest_first() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let first = store.allocate().unwrap();
         store.publish(0, sample_version(first, 10)).unwrap();
         let second = store.allocate().unwrap();
@@ -277,7 +289,7 @@ mod tests {
     /// keeps its own metadata and latest version.
     #[test]
     fn per_k_isolation() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let v0 = store.allocate().unwrap();
         store.publish(0, sample_version(v0, 100)).unwrap();
         let v1 = store.allocate().unwrap();
@@ -297,7 +309,7 @@ mod tests {
     #[test]
     fn allocated_id_publish_resumes_from_markers() {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut store = Store::new(db.clone(), 0);
+        let store = Store::new(db.clone(), version_map(db.clone(), 0));
         // Five registrations burn ids 0 through 4.
         for pov in 0..5u64 {
             store.register_version(anchor_key(AnchorInput { root: 1, pov, k: 0 })).unwrap();
@@ -316,7 +328,10 @@ mod tests {
         assert_eq!(store.register_version(anchor_key(AnchorInput { root: 1, pov: 5, k: 0 })).unwrap(), 6);
         drop(store);
         // A fresh instance resumes past every marked id.
-        assert_eq!(Store::new(db, 0).register_version(anchor_key(AnchorInput { root: 1, pov: 6, k: 0 })).unwrap(), 7);
+        assert_eq!(
+            Store::new(db.clone(), version_map(db, 0)).register_version(anchor_key(AnchorInput { root: 1, pov: 6, k: 0 })).unwrap(),
+            7
+        );
         drop(lt);
     }
 
@@ -324,7 +339,7 @@ mod tests {
     /// the record's key coordinates (k, h, j, version).
     #[test]
     fn decode_error_carries_key_context() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let version = store.allocate().unwrap();
         store.publish(0, sample_version(version, 42)).unwrap();
         // Corrupt the leaf record value of (k 0, h 0, j 0, version 0) with an
@@ -348,7 +363,7 @@ mod tests {
     fn publish_at_the_registered_id() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let key = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
-        let mut store = Store::new(db, 0);
+        let store = Store::new(db.clone(), version_map(db, 0));
         let id = store.register_version(key.clone()).unwrap();
         assert_eq!(id, 0);
         assert_eq!(store.resolve_publish_id(0, &key).unwrap(), id, "the unpublished id resolves");
@@ -382,7 +397,7 @@ mod tests {
     fn resolve_without_registration_is_rejected() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let key = anchor_key(AnchorInput { root: 1, pov: 3, k: 0 });
-        let store = Store::new(db.clone(), 0);
+        let store = Store::new(db.clone(), version_map(db.clone(), 0));
         let error = store.resolve_publish_id(0, &key).unwrap_err();
         assert!(matches!(error, StoreError::KeyNotFound(_)));
 
@@ -402,7 +417,7 @@ mod tests {
     fn anchor_of_other_k_is_rejected() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let key = anchor_key(AnchorInput { root: 1, pov: 1, k: 1 });
-        let store = Store::new(db.clone(), 2);
+        let store = Store::new(db.clone(), version_map(db.clone(), 2));
         let id = store.register_version(key.clone()).unwrap();
         let counter: u8 = DatabaseStorePrefixes::DagKnightConflictZoneCounter.into();
         let mut registered_marker = vec![counter];
@@ -426,12 +441,12 @@ mod tests {
     fn malformed_anchor_value_reads_error() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let key = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
-        Store::new(db.clone(), 0).register_version(key.clone()).unwrap();
+        Store::new(db.clone(), version_map(db.clone(), 0)).register_version(key.clone()).unwrap();
 
         let prefix: u8 = DatabaseStorePrefixes::DagKnightConflictZoneVersions.into();
         db.put(DbKey::new(&[prefix], key.as_ref()), [0u8; 7].as_slice()).unwrap();
         // A fresh store bypasses the registering instance's cache.
-        let error = Store::new(db, 0).resolve_anchor(&key).unwrap_err();
+        let error = Store::new(db.clone(), version_map(db, 0)).resolve_anchor(&key).unwrap_err();
         assert!(matches!(error, StoreError::DataInconsistency(ref message) if message.contains("8 big-endian bytes")));
     }
 }

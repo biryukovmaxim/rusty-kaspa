@@ -17,9 +17,7 @@
 //!   the production singleton across all k. Its module doc carries the
 //!   normative newest-suffix invariant that makes cache hits authoritative.
 //!
-//! [`TreeBuilder`] holds the tree algorithm (add/push/pull, range additions,
-//! hole correction, leaf scans, root growth, publication) and is generic over
-//! the store trait. Generic over the leaf value `T` and the score arithmetic
+//! The levels are generic over the leaf value `T` and the score arithmetic
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
 
 mod api;
@@ -32,6 +30,7 @@ mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use builder::{AncestryProbe, Arrival, OpenTree, TreeBuilder};
+pub(crate) use db::ANCHOR_CACHE_ENTRIES;
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, RevVersion, VersionKey};
 pub use mem::MemoryUmcTreeStore;
@@ -45,12 +44,18 @@ pub use stores::{Capacities, UmcTreeStores};
 /// key built from them, and a one-leaf state published under a registered key.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::sync::Arc;
+
     use kaspa_consensus_core::KType;
-    use kaspa_database::prelude::StoreResult;
+    use kaspa_database::create_temp_db;
+    use kaspa_database::prelude::{ConnBuilder, StoreResult, VersionMap, VersionNamespaces};
+    use kaspa_database::registry::DatabaseStorePrefixes;
+    use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
 
-    use super::{OpenTree, TreeBuilder, UmcTreeStore};
+    use super::{Capacities, OpenTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
     use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+    use crate::processes::dagknight::umc_voting::SignedWork;
 
     /// The zone and the block an anchor key names, as `u64` words.
     pub(crate) struct AnchorInput {
@@ -70,11 +75,28 @@ pub(crate) mod test_support {
     /// Publish, from scratch in partition `k`, the one-leaf state a builder
     /// writes for a tree's first leaf (of value `0`) under `anchor`: register
     /// the key, resolve its id, and publish at it; returns that id.
-    pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &mut St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
+    pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
         store.register_version(anchor.clone())?;
         let publishes_at = store.resolve_publish_id(k, &anchor)?;
         let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
         builder.append_leaf(0);
         builder.publish()
+    }
+
+    /// A per-rig UMC tree facade over its own temporary database and standalone
+    /// version map (16 cached anchor entries, 4096 node and 1024 metadata
+    /// cache entries). Committed fills in the rig build states into it; the
+    /// caller drops the returned lifetime last.
+    pub(crate) fn test_facade() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>) {
+        let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let versions = VersionMap::new(
+            db.clone(),
+            VersionNamespaces {
+                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
+                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
+            },
+            16,
+        );
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })))
     }
 }

@@ -1,10 +1,6 @@
-//! Memory representation of the UMC tree: a bounded cache shared by the facade
-//! (as its cache level) and an exact unbounded store for tests and ephemeral use.
-//!
-//! The cache is keyed by the exact storage keys ([`NodeKey`]/[`VersionKey`]), so
-//! memory ordering equals DB ordering and the same seek constants serve both levels.
+//! Memory representation of the UMC tree: a bounded cache used by the facade
+//! as its cache level, and an exact unbounded store for tests and ephemeral use.
 
-#[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -38,11 +34,9 @@ impl HasVersion for VersionKey {
 }
 
 /// BTreeMap keyed by the exact storage key (DB-shaped ordering) plus a
-/// version-ordered eviction index. Capacity is an entry count.
-///
-/// Eviction removes the globally lowest version first; ties break by key bytes
-/// ascending. An insert at capacity whose eviction-order key does not sort
-/// strictly above the current minimum is not admitted (admission guard).
+/// version-ordered eviction index. Capacity is an entry count: eviction removes
+/// the globally lowest version first, and an insert at capacity that does not
+/// sort above the current minimum is not admitted.
 pub(crate) struct BoundedCache<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> {
     /// Retained entries in storage-key order.
     entries: BTreeMap<K, V>,
@@ -70,15 +64,10 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
         self.entries.get(key)
     }
 
-    /// Insert with the admission guard and capacity eviction.
-    ///
-    /// At capacity, an entry whose eviction-order key `(version, key)` does not
-    /// sort strictly above the current minimum is not admitted: it would itself
-    /// be the next eviction candidate, and admitting it could leave an older
-    /// version cached while a newer version of the same coordinate lives only
-    /// in the DB. Otherwise the minimum entry is evicted to make room.
-    /// Re-inserting an already-present key is a caller bug (asserted in debug
-    /// builds); every write path inserts each exact key at most once.
+    /// Insert with the admission guard and capacity eviction: at capacity the
+    /// globally coldest entry is evicted to make room, unless the new entry
+    /// itself is the coldest, in which case it is not admitted. Re-inserting an
+    /// already-present key is a caller bug (asserted in debug builds).
     pub(crate) fn insert(&mut self, key: K, value: V) {
         debug_assert!(!self.entries.contains_key(&key), "duplicate cache key insert");
         let order = (key.version(), key);
@@ -98,8 +87,7 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
     }
 
     /// First entry at or after `seek` whose key matches `prefix_len` bytes of
-    /// `seek`; `None` when no such entry exists. This is the newest-first range
-    /// probe both levels use for `latest_*` queries.
+    /// `seek`; `None` when no such entry exists.
     pub(crate) fn latest_matching(&self, seek: &K, prefix_len: usize) -> Option<(&K, &V)> {
         self.entries.range(seek..).next().filter(|(k, _)| k.as_ref().get(..prefix_len) == seek.as_ref().get(..prefix_len))
     }
@@ -132,13 +120,13 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
 /// space per store instance, independent of the DB level's namespaces.
 pub struct MemoryUmcTreeStore<T, S> {
     /// Version-id allocator image; ids are handed out monotonically and never
-    /// reused. Test scaffolding: production ids come from the coloring store.
-    #[cfg(test)]
+    /// reused: registrations, allocations and transient reservations all draw
+    /// from it.
     next_version_id: Cell<u64>,
     /// Published node records keyed exactly as the DB level keys them.
-    nodes: BoundedCache<NodeKey, NodeRecord<T, S>>,
+    nodes: RefCell<BoundedCache<NodeKey, NodeRecord<T, S>>>,
     /// Published version metadata keyed exactly as the DB level keys it.
-    versions: BoundedCache<VersionKey, VersionMetadata>,
+    versions: RefCell<BoundedCache<VersionKey, VersionMetadata>>,
     /// Anchor entries: anchor key to its registered version id.
     anchors: RefCell<HashMap<ConflictZoneColoringKey, u64>>,
 }
@@ -146,10 +134,9 @@ pub struct MemoryUmcTreeStore<T, S> {
 impl<T, S> Default for MemoryUmcTreeStore<T, S> {
     fn default() -> Self {
         Self {
-            #[cfg(test)]
             next_version_id: Cell::new(0),
-            nodes: BoundedCache::new(usize::MAX),
-            versions: BoundedCache::new(usize::MAX),
+            nodes: RefCell::new(BoundedCache::new(usize::MAX)),
+            versions: RefCell::new(BoundedCache::new(usize::MAX)),
             anchors: RefCell::new(HashMap::new()),
         }
     }
@@ -164,7 +151,7 @@ impl<T: Clone, S: Score> MemoryUmcTreeStore<T, S> {
     /// Start a working tree in partition `k` from scratch, or extending the
     /// published state named by `open.extends`, publishing at
     /// `open.publishes_at`; panics on an unknown anchor version.
-    pub fn begin(&mut self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
+    pub fn begin(&self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
         TreeBuilder::begin(self, k, open)
     }
 }
@@ -176,7 +163,7 @@ impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for MemoryUmcTreeStore<T, S> {
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
         let key = NodeKey::new(DatabaseStorePrefixes::DagKnightUmcNodes.into(), k, node.h, node.j, node.version);
-        Ok(self.nodes.get(&key).cloned())
+        Ok(self.nodes.borrow().get(&key).cloned())
     }
 
     fn latest_node(&self, k: KType, coord: NodeCoord) -> StoreResult<Option<VersionedNode<T, S>>> {
@@ -184,18 +171,19 @@ impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for MemoryUmcTreeStore<T, S> {
         let seek = NodeKey::seek_latest(prefix, k, coord.h, coord.j);
         Ok(self
             .nodes
+            .borrow()
             .latest_matching(&seek, NodeKey::COORDINATE_PREFIX_LEN)
             .map(|(key, record)| VersionedNode { version: key.version(), record: record.clone() }))
     }
 
     fn metadata(&self, k: KType, version: u64) -> StoreResult<Option<VersionMetadata>> {
         let key = VersionKey::new(DatabaseStorePrefixes::DagKnightUmcVersions.into(), k, version);
-        Ok(self.versions.get(&key).cloned())
+        Ok(self.versions.borrow().get(&key).cloned())
     }
 
     fn latest_version(&self, k: KType) -> StoreResult<Option<u64>> {
         let seek = VersionKey::seek_latest(DatabaseStorePrefixes::DagKnightUmcVersions.into(), k);
-        Ok(self.versions.latest_matching(&seek, VersionKey::K_PREFIX_LEN).map(|(key, _)| key.version()))
+        Ok(self.versions.borrow().latest_matching(&seek, VersionKey::K_PREFIX_LEN).map(|(key, _)| key.version()))
     }
 }
 
@@ -218,15 +206,23 @@ impl<T: Clone, S: Score> UmcTreeStore<T, S> for MemoryUmcTreeStore<T, S> {
         Ok(version)
     }
 
-    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
+    fn reserve_transient_id(&self) -> StoreResult<u64> {
+        let version = self.next_version_id.get();
+        self.next_version_id.set(version + 1);
+        Ok(version)
+    }
+
+    fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
         if self.metadata(k, publish.version)?.is_some() {
             return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", publish.version)));
         }
         let node_prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
+        let mut nodes = self.nodes.borrow_mut();
         for (coord, record) in publish.records.iter() {
-            self.nodes.insert(NodeKey::new(node_prefix, k, coord.h, coord.j, publish.version), record.clone());
+            nodes.insert(NodeKey::new(node_prefix, k, coord.h, coord.j, publish.version), record.clone());
         }
         self.versions
+            .borrow_mut()
             .insert(VersionKey::new(DatabaseStorePrefixes::DagKnightUmcVersions.into(), k, publish.version), publish.metadata);
         Ok(publish.version)
     }
@@ -390,7 +386,7 @@ mod tests {
         let error = store.resolve_publish_id(0, &key).unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
         // The edge guard: a second state built at the same id is refused. It
-        // extends nothing — an id is single-use, so no real flow extends and
+        // extends nothing: an id is single-use, so no real flow extends and
         // publishes at one id.
         let mut b = store.begin(0, OpenTree { extends: None, publishes_at: registered });
         b.append_leaf(7);
@@ -414,5 +410,22 @@ mod tests {
         assert!(payload.downcast_ref::<String>().is_some_and(|message| message.contains("names k 1")), "{payload:?}");
         assert_eq!(store.resolve_anchor(&key).unwrap(), Some(id), "the registration stands");
         assert_eq!(store.latest_version(0).unwrap(), None, "the state was not published");
+    }
+
+    /// A transient reservation consumes an id off the memory store's counter:
+    /// two reservations are distinct, and a following allocation is distinct
+    /// from both and strictly greater. Kills a reserve that hands the same id
+    /// out every time or leaves the counter unmoved.
+    #[test]
+    fn transient_reserve_consumes_ids_from_the_counter() {
+        let store = MemoryUmcTreeStore::<u64, i64>::new();
+        let first = store.reserve_transient_id().unwrap();
+        let second = store.reserve_transient_id().unwrap();
+        assert_ne!(first, second, "two transient reservations take distinct ids");
+
+        let next = store.allocate().unwrap();
+        assert_ne!(next, first, "a transient id is never re-issued as an allocation");
+        assert_ne!(next, second, "the second transient id is never re-issued either");
+        assert!(next > second, "allocations continue strictly past the transient reservations");
     }
 }
