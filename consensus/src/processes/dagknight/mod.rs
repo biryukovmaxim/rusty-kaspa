@@ -11,6 +11,7 @@ pub mod chain_coloring_iterator;
 pub mod manager;
 pub mod protocol;
 pub mod rank_search;
+pub mod stores;
 pub mod tie_breaking;
 pub mod topology_iterator;
 #[cfg(test)]
@@ -18,6 +19,8 @@ mod umc_baseline;
 pub mod umc_tree;
 pub mod umc_tree_voter;
 pub mod umc_voting;
+
+pub use stores::DagKnightStores;
 
 pub struct GroupMetadata {
     /// The subgroup's next chain ancestor above the conflict genesis (its NCA)
