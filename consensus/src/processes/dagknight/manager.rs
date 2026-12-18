@@ -2383,6 +2383,9 @@ mod anchor_search_probes {
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
+    use crate::processes::dagknight::{
+        DagknightCounters, protocol::DagknightExecutor, umc_cascade_persistence::MemoryUmcCascadeStore,
+    };
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
@@ -2967,5 +2970,709 @@ mod anchor_search_probes {
         );
         assert!(targets > 50, "too few targets checked: {targets}");
         assert_eq!(mismatches, 0, "committed anchor search diverges from the full enumeration of agreeing ancestors");
+    }
+
+    // -----------------------------------------------------------------------
+    // Resumed fills, the bound and the frontier
+    //
+    // Three shapes that the committed search does not handle. Each comes first on a small DAG and
+    // then at random:
+    //
+    // - a fill that resumes, behind a chain descendant that arrives late;
+    // - a heavy block below the recordless parent of a recorded parent, which the bound `u` misses;
+    // - an agreeing anchor below another block of the frontier, through blocks that do not agree,
+    //   which the frontier drops.
+    // -----------------------------------------------------------------------
+
+    /// Compact bits for work 256 (exponent 32, mantissa 2^16).
+    const MID: u32 = 0x2000ffff;
+
+    /// Compact bits for work 16400 (exponent 32, mantissa 1023).
+    const HUGE: u32 = 0x200003ff;
+
+    /// The executor of `dagknight()` over the in-memory stores.
+    type Executor = DagknightExecutor<
+        MemoryConflictZoneColoringStore,
+        MemoryHeaderStore,
+        MemoryRelationsStore,
+        MemoryUmcCascadeStore,
+        MemoryReachabilityStore,
+    >;
+
+    // A chain descendant that the tips reach only through a block without a record.
+    //
+    // 1 ─ 2 = c ─┬─ 3 = N ─┬─ 4 = T1
+    //             │          ├─ 5 = T2
+    //             │          └─ 6 = u
+    //             └─ 9 = T
+    //
+    // 7 = r: parents [u, 1], chain parent 1. A DAG descendant of c without a committed record.
+    // 8 = X: parents [T1, r], chain parent T1.
+    //
+    // The first fill, tips [T1, T2, T], starts at the conflict genesis and colors N, T1, T2, T.
+    // Then u, r and X arrive. The second fill, tips [T2, T, X], resumes from the stored records.
+    // The walk from the tips skips r, which is not a chain descendant of c, so u lies in the future
+    // of no recorded block: a resumed fill can leave it without a record although it descends from
+    // c by chain. The search for X reaches u through r, and u agrees with X.
+    //
+    // Asserts that the resumed fill does not halt, and that it leaves the records of one fill from
+    // the empty store.
+    #[test]
+    fn test_resumed_fill_colors_late_chain_descendant() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![3], 3, LOW),
+            (5, vec![3], 3, LOW),
+            (6, vec![3], 3, LOW),
+            (7, vec![6, 1], 1, LOW),
+            (8, vec![4, 7], 4, LOW),
+            (9, vec![2], 2, LOW),
+        ];
+        let (b, root) = build(&spec, Some(2), &TKey::new()).unwrap();
+        for k in 0..=3u16 {
+            // One fill from the empty store.
+            let whole = manager(&b, k, false, root);
+            fill(&whole, &[5, 9, 8]).unwrap();
+
+            // Two fills, as the node runs them while the conflict lasts.
+            let resumed = manager(&b, k, false, root);
+            fill(&resumed, &[4, 5, 9]).unwrap();
+            let second = fill(&resumed, &[5, 9, 8]);
+            assert!(second.is_ok(), "k={k}: the resumed fill halts: {second:?}");
+            assert_eq!(
+                records(&resumed, 9),
+                records(&whole, 9),
+                "k={k}: a resumed fill and one fill from the empty store leave different records"
+            );
+        }
+    }
+
+    // The DAG above through `dagknight()`: two calls on one executor, the second resuming from the
+    // records of the first. T is a child of the conflict genesis, so both calls find the same one.
+    //
+    //     dagknight([T1, T2, T])   colors N, T1, T2, T
+    //     dagknight([T2, T, X])    colors X
+    //
+    // Asserts that the second call does not halt, and that it returns the selected parent of one
+    // call from the empty store over the same tips.
+    #[test]
+    fn test_second_dagknight_call_matches_one_call() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![3], 3, LOW),
+            (5, vec![3], 3, LOW),
+            (6, vec![3], 3, LOW),
+            (7, vec![6, 1], 1, LOW),
+            (8, vec![4, 7], 4, LOW),
+            (9, vec![2], 2, LOW),
+        ];
+        let whole = catch_panic(|| build_executor(&spec).dagknight(&[h(5), h(9), h(8)]));
+
+        let executor = build_executor(&spec);
+        let first = catch_panic(|| executor.dagknight(&[h(4), h(5), h(9)]));
+        if let Err(text) = first {
+            panic!("dagknight([T1, T2, T]) halts: {text}");
+        }
+        let second = catch_panic(|| executor.dagknight(&[h(5), h(9), h(8)]));
+
+        let second = match second {
+            Ok(data) => data,
+            Err(text) => panic!("dagknight([T2, T, X]) halts on the second call: {text}"),
+        };
+        let whole = match whole {
+            Ok(data) => data,
+            Err(text) => panic!("dagknight([T2, T, X]) halts on an empty store: {text}"),
+        };
+        assert_eq!(
+            second.selected_parent, whole.selected_parent,
+            "the second call and one call from the empty store select different parents"
+        );
+    }
+
+    // The bound `u` against a heavy block below the recordless parent of a recorded parent.
+    //
+    // 1 ─┬─ 2 = c ──┬─ 5 = a ── 6 = g ──┐        c: conflict genesis
+    //    │          │            │      ├─ 8 = X   parents [g, b], chain parent g
+    //    │          ├─ 7 = b ────┼──────┘         work 256
+    //    │          │            │
+    //    └─ 3 = q ── 4 = p ──────┘               p: parents [c, q], chain parent q, work 4096
+    //                                          p is in the zone without a record
+    // 9 = T: second tip
+    //
+    // Header blue work: p 100, every other block its number. Work 2 everywhere but p (4096) and
+    // b (256).
+    //
+    // g anchors at c with the packet [p, a]: 4102 with its own work. Both parents of X carry a
+    // record, so the bound u comes from their stored H. A packet of X can hold p, which lies below
+    // a parent of g that has no record: H(g) bounds p only if it covers the parents without a
+    // record. With H(g) at 2 the bound is 256, the incumbent g scores 4102, and the peak 4 plus
+    // three times 256 ends the search before c is scored.
+    //
+    // Asserts search value == full-scan value at k = 2. The full scan anchors X at c with
+    // [p, b, g]: 4356.
+    #[test]
+    fn test_bound_covers_heavy_block_below_recorded_parent() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![1], 1, LOW),
+            (4, vec![2, 3], 3, HIGH),
+            (5, vec![2], 2, LOW),
+            (6, vec![4, 5], 5, LOW),
+            (7, vec![2], 2, MID),
+            (8, vec![6, 7], 6, LOW),
+            (9, vec![2], 2, LOW),
+        ];
+        let t: TKey = [(4, 100)].into_iter().collect();
+        let (got, best) = rooted("heavy block below a recorded parent", &spec, 2, 8, &t);
+        assert_eq!(got, best, "search value {got}, full scan value {best}");
+    }
+
+    // An agreeing anchor that lies below another block of the frontier, through blocks that do not
+    // agree. Every block carries a record and has work 2.
+    //
+    // 1 ─ 2 = c ─┬─ 3 ─ 4 ─ 5 ─ 6 = h3
+    //             │                 │
+    //             └─ 7 ─┬─ 8 = z ───┤        z, z2: parents [7, 6], chain parent 7
+    //                   └─ 9 = z2 ──┤
+    // 3 ─ 10 ─ 11 = a:  parents [10, 8], chain parent 10
+    // 12 = X:  parents [a, z2], chain parent a.  13 = T: parent 7, second tip.
+    //
+    // For X the frontier holds a, c and h3: a agrees; z2 does not agree, and behind it lie 7, which
+    // does not agree either, then c and h3. h3 lies below a through z, so h3 is not a maximal parent
+    // of the frontier. The walk from a follows agreeing parents only, so it does not reach h3
+    // through z either.
+    //
+    // a anchors at h3 with the packet [z]: 14 with its own work. As the anchor of X, h3 takes the
+    // packet [a, z2, z]: 16 before its own work, against 14 for a.
+    //
+    // Asserts search value == full-scan value at k = 2.
+    #[test]
+    fn test_agreeing_anchor_below_another_frontier_block_is_scored() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![3], 3, LOW),
+            (5, vec![4], 4, LOW),
+            (6, vec![5], 5, LOW),
+            (7, vec![2], 2, LOW),
+            (8, vec![7, 6], 7, LOW),
+            (9, vec![7, 6], 7, LOW),
+            (10, vec![3], 3, LOW),
+            (11, vec![10, 8], 10, LOW),
+            (12, vec![11, 9], 11, LOW),
+            (13, vec![7], 7, LOW),
+        ];
+        let (got, best) = rooted("agreeing anchor below another frontier block", &spec, 2, 12, &TKey::new());
+        assert_eq!(got, best, "search value {got}, full scan value {best}");
+    }
+
+    // Random DAGs with blocks without a record, one fill from the empty store, k = 0..=3. Every
+    // chain descendant of the conflict genesis must get the record of the recurrence.
+    #[test]
+    fn test_search_matches_recurrence_with_recordless_blocks() {
+        let report = check_sample(Sample { label: "one fill", dags: 4000, seed: 0x1190_a301, fills: Fills::Whole, shown: 6 });
+        assert!(report.is_clean(), "{report:#?}");
+    }
+
+    // The same DAGs in three fills over growing tip sets, as the node colors a conflict that lasts.
+    #[test]
+    fn test_search_matches_recurrence_across_resumed_fills() {
+        let report = check_sample(Sample { label: "three fills", dags: 4000, seed: 0x1190_a302, fills: Fills::Resumed, shown: 6 });
+        assert!(report.is_clean(), "{report:#?}");
+    }
+
+    /// One stored record, reduced to what the comparisons read.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Record {
+        /// The colored block.
+        block: u64,
+        /// The work of its blue set, itself included.
+        work: BlueWorkType,
+        /// The ids of its blue set.
+        blues: Vec<u64>,
+    }
+
+    /// How a sample is colored and reported.
+    struct Sample {
+        /// Name on the printed summary line.
+        label: &'static str,
+        /// Number of DAGs to draw.
+        dags: usize,
+        /// Seed of the generator.
+        seed: u64,
+        /// Fills per DAG.
+        fills: Fills,
+        /// How many deviations and halts to print.
+        shown: usize,
+    }
+
+    /// How many fills a sample runs per DAG.
+    #[derive(Clone, Copy)]
+    enum Fills {
+        /// One fill from the empty store, over all tips.
+        Whole,
+        /// Three fills over growing tip sets, the last one over all tips.
+        Resumed,
+    }
+
+    /// What a sample found.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Report {
+        /// DAGs that reached the fill.
+        dags: usize,
+        /// Records equal to the recurrence.
+        records: usize,
+        /// Chain descendants of the root left without a record.
+        missing: usize,
+        /// Fills that halted.
+        halts: usize,
+        /// Records with less work than the recurrence: the search stopped early.
+        below: usize,
+        /// Records with more work than the recurrence: the recurrence missed a candidate.
+        above: usize,
+        /// Records with the work of the recurrence and another blue set.
+        sets: usize,
+    }
+
+    impl Report {
+        /// Whether every record equals the recurrence.
+        fn is_clean(&self) -> bool {
+            self.missing + self.halts + self.below + self.above + self.sets == 0
+        }
+    }
+
+    /// The committed rule by full scan over a DAG with the conflict genesis `root`.
+    ///
+    /// A block that descends from `root` by chain takes, over its agreeing ancestors, the anchor
+    /// with the highest `W(anchor) + packet work`. `W` is the work of a record's blue set, itself
+    /// included. The packet holds the first `k + 1` blocks of the open diamond in falling header
+    /// blue work order, larger id first. The agreeing ancestors of a block are `root` and the
+    /// blocks on whose chain its first chain block above `root` lies. A block that descends from
+    /// `root` only through another parent gets no record.
+    struct Recurrence {
+        /// Parent ids per block, indexed by id.
+        parents: Vec<Vec<u64>>,
+        /// Chain parent id per block, 0 for the genesis.
+        chain_parent: Vec<u64>,
+        /// Work per block.
+        work: Vec<u64>,
+        /// Header blue work per block.
+        key: Vec<u64>,
+        /// `descends[a][b]`: `a` is a DAG ancestor of `b`.
+        descends: Vec<Vec<bool>>,
+        /// `in_zone[b]`: `b` is `root` or descends from it.
+        in_zone: Vec<bool>,
+        /// `by_chain[b]`: `b` is `root` or descends from it by chain.
+        by_chain: Vec<bool>,
+        /// The first chain block above `root` on the chain of each block that descends from `root` by chain.
+        nca: Vec<u64>,
+        /// The anchor of each record, as an id.
+        anchor: Vec<u64>,
+        /// The packet of each record, in stored order.
+        packet: Vec<Vec<u64>>,
+        /// The work of each record's blue set, itself included.
+        blue_work: Vec<u64>,
+        /// The conflict genesis.
+        root: u64,
+    }
+
+    impl Recurrence {
+        /// The tables of `spec` under the conflict genesis `root`; the records come from [`Self::color`].
+        fn new(spec: &Spec, root: u64, t: &TKey) -> Self {
+            let n = spec.len();
+            let mut parents = vec![vec![]; n + 1];
+            let mut chain_parent = vec![0; n + 1];
+            let mut work = vec![0; n + 1];
+            let mut key = vec![0; n + 1];
+            for &(i, ref ps, sp, bits) in spec {
+                parents[i as usize] = ps.clone();
+                chain_parent[i as usize] = sp;
+                work[i as usize] = calc_work(bits).to_string().parse().unwrap();
+                key[i as usize] = tkey(t, i);
+            }
+
+            // Ancestry, zone membership and chain descent.
+            let mut descends = vec![vec![false; n + 1]; n + 1];
+            for j in 1..=n {
+                for &p in &parents[j] {
+                    descends[p as usize][j] = true;
+                    for row in &mut descends {
+                        if row[p as usize] {
+                            row[j] = true;
+                        }
+                    }
+                }
+            }
+            let r = root as usize;
+            let mut in_zone = vec![false; n + 1];
+            in_zone[r] = true;
+            for j in 1..=n {
+                in_zone[j] = in_zone[j] || descends[r][j];
+            }
+            let by_chain = chain_subtree(spec, root);
+
+            // The first chain block above the root: the last block met before the root on the way down.
+            let mut nca = vec![0; n + 1];
+            for (j, first) in nca.iter_mut().enumerate().skip(1) {
+                let (mut current, mut child) = (j, j);
+                while current != r && chain_parent[current] != 0 {
+                    child = current;
+                    current = chain_parent[current] as usize;
+                }
+                if current == r {
+                    *first = child as u64;
+                }
+            }
+
+            Recurrence {
+                parents,
+                chain_parent,
+                work,
+                key,
+                descends,
+                in_zone,
+                by_chain,
+                nca,
+                anchor: vec![0; n + 1],
+                packet: vec![vec![]; n + 1],
+                blue_work: vec![0; n + 1],
+                root,
+            }
+        }
+
+        /// Colors every block at width `k`, in topological order. A block with one zone parent inherits it.
+        fn color(&mut self, k: u16) {
+            let q = k as usize + 1;
+            let r = self.root as usize;
+            let n = self.work.len() - 1;
+            let chain_parent = &self.chain_parent;
+            for j in r..=n {
+                if !self.in_zone[j] || !self.by_chain[j] {
+                    continue;
+                }
+
+                // The root is its own record.
+                if j == r {
+                    self.blue_work[j] = self.work[j];
+                    continue;
+                }
+
+                let zone_parents: Vec<usize> = self.parents[j].iter().map(|&p| p as usize).filter(|&p| self.in_zone[p]).collect();
+                let maximal: Vec<usize> =
+                    zone_parents.iter().copied().filter(|&p| !zone_parents.iter().any(|&x| x != p && self.descends[p][x])).collect();
+
+                // One zone parent: inherit it.
+                if let [only] = maximal[..] {
+                    self.anchor[j] = only as u64;
+                    self.blue_work[j] = self.blue_work[only] + self.work[j];
+                    continue;
+                }
+
+                // Agreement: the block's first chain block above the root lies on the candidate's chain.
+                let nca = self.nca[j] as usize;
+                let agrees = |a: usize| {
+                    // The root agrees with every block.
+                    if a == r {
+                        return true;
+                    }
+                    let mut current = a;
+                    while current != r && current != 0 {
+                        if current == nca {
+                            return true;
+                        }
+                        current = chain_parent[current] as usize;
+                    }
+                    false
+                };
+
+                // The incumbent: the heaviest agreeing zone parent, larger id first.
+                let incumbent = maximal
+                    .iter()
+                    .copied()
+                    .filter(|&a| agrees(a))
+                    .max_by(|&x, &y| self.blue_work[x].cmp(&self.blue_work[y]).then_with(|| x.cmp(&y)))
+                    .unwrap();
+                let mut best = self.blue_work[incumbent] + self.work[j];
+                self.anchor[j] = incumbent as u64;
+
+                // Every zone ancestor in falling blue work order; a tie leaves the incumbent.
+                let mut candidates: Vec<usize> = (1..j).filter(|&a| self.in_zone[a] && self.descends[a][j]).collect();
+                candidates.sort_by(|&x, &y| self.blue_work[y].cmp(&self.blue_work[x]).then_with(|| y.cmp(&x)));
+                for a in candidates {
+                    if !agrees(a) {
+                        continue;
+                    }
+
+                    // The open diamond in falling header blue work order, larger id first.
+                    let mut diamond: Vec<usize> =
+                        (1..j).filter(|&x| self.in_zone[x] && x != a && self.descends[a][x] && self.descends[x][j]).collect();
+                    diamond.sort_by(|&x, &y| self.key[y].cmp(&self.key[x]).then_with(|| y.cmp(&x)));
+                    let packet: Vec<u64> = diamond.into_iter().take(q).map(|x| x as u64).collect();
+
+                    let value = self.blue_work[a] + packet.iter().map(|&x| self.work[x as usize]).sum::<u64>() + self.work[j];
+                    if value > best {
+                        best = value;
+                        self.anchor[j] = a as u64;
+                        self.packet[j] = packet;
+                    }
+                }
+                self.blue_work[j] = best;
+            }
+        }
+
+        /// The record of `block`: its blue set is the block, the blues of its record and those of every anchor down to the root.
+        fn record(&self, block: u64) -> Record {
+            let mut blues = vec![];
+            let mut current = block as usize;
+            loop {
+                blues.push(current as u64);
+                blues.extend(self.packet[current].iter().copied());
+                if current as u64 == self.root {
+                    break;
+                }
+                current = self.anchor[current] as usize;
+            }
+            blues.sort_unstable();
+            Record { block, work: BlueWorkType::from_u64(self.blue_work[block as usize]), blues }
+        }
+    }
+
+    /// `subtree[b]`: block `b` is `root` or descends from it by chain.
+    fn chain_subtree(spec: &Spec, root: u64) -> Vec<bool> {
+        let mut subtree = vec![false; spec.len() + 1];
+        for (block, inside) in subtree.iter_mut().enumerate().skip(1) {
+            // Chain parent ids only decrease, so the walk ends at or below the root.
+            let mut current = block;
+            while current > root as usize {
+                current = spec[current - 1].2 as usize;
+            }
+            *inside = current == root as usize;
+        }
+        subtree
+    }
+
+    /// Whether `target` is `sources` or descends from one of them.
+    fn reachable(spec: &Spec, sources: &[u64], target: u64) -> bool {
+        let mut seen = vec![false; spec.len() + 1];
+        let mut stack = sources.to_vec();
+        while let Some(x) = stack.pop() {
+            if x == target {
+                return true;
+            }
+            if seen[x as usize] {
+                continue;
+            }
+            seen[x as usize] = true;
+            stack.extend(spec[x as usize - 1].1.iter().copied());
+        }
+        false
+    }
+
+    /// Whether `candidate` is an ancestor or a descendant of one of `chosen`: real blocks list an antichain of parents.
+    fn conflicts(spec: &Spec, chosen: &[u64], candidate: u64) -> bool {
+        reachable(spec, chosen, candidate) || chosen.iter().any(|&p| reachable(spec, &[candidate], p))
+    }
+
+    /// The tips of the DAG made of the blocks `1..=last`.
+    fn tip_set(spec: &Spec, last: u64) -> Vec<u64> {
+        (1..=last).filter(|&i| !(2..=last).any(|j| spec[j as usize - 1].1.contains(&i))).collect()
+    }
+
+    /// A random DAG whose conflict genesis sits on a short chain, with `zone` blocks after it.
+    ///
+    /// A later block takes its chain parent outside the root's chain subtree one time in five, which
+    /// puts it in the zone without a record. Its other parents are an antichain of earlier blocks
+    /// drawn from anywhere. Works come from four levels.
+    fn random_zone_dag(rng: &mut Rng, zone: u64) -> (Spec, u64) {
+        let root = 2 + rng.below(3);
+        let mut spec: Spec = vec![(1, vec![], 0, LOW)];
+        for i in 2..=root {
+            spec.push((i, vec![i - 1], i - 1, LOW));
+        }
+
+        for i in root + 1..=root + zone {
+            // Chain parent: inside the root's chain subtree, or outside it.
+            let outside = rng.below(5) == 0;
+            let subtree = chain_subtree(&spec, root);
+            let pool: Vec<u64> = (1..i).filter(|&x| subtree[x as usize] != outside).collect();
+            let chain_parent = pool[rng.below(pool.len() as u64) as usize];
+
+            // Up to three more parents, none an ancestor or a descendant of another.
+            let want = 1 + rng.below(3);
+            let mut parents = vec![chain_parent];
+            for _ in 0..12 {
+                if parents.len() > want as usize {
+                    break;
+                }
+                let candidate = 1 + rng.below(i - 1);
+                if conflicts(&spec, &parents, candidate) {
+                    continue;
+                }
+                parents.push(candidate);
+            }
+            parents.sort();
+
+            let bits = [LOW, LOW, MID, HIGH, HIGH, HUGE][rng.below(6) as usize];
+            spec.push((i, parents, chain_parent, bits));
+        }
+        (spec, root)
+    }
+
+    /// The stored record of `block` with its whole blue set, or `None` when it has none.
+    fn stored_record(mgr: &Manager, block: u64) -> Option<Record> {
+        if !mgr.has(h(block)) {
+            return None;
+        }
+
+        // The block, the blues of its record and those of every anchor down to the root.
+        let mut blues = vec![block];
+        let mut current = block;
+        while current != id(&mgr.root) {
+            let cd = mgr.get_data(h(current)).unwrap();
+            blues.extend(ids(cd.blues.iter().copied()));
+            current = id(&cd.selected_anchor);
+        }
+        blues.sort_unstable();
+        Some(Record { block, work: mgr.get_data(h(block)).unwrap().blue_work, blues })
+    }
+
+    /// The records of the blocks `2..=last` that have one, in id order.
+    fn records(mgr: &Manager, last: u64) -> Vec<Record> {
+        (2..=last).filter_map(|block| stored_record(mgr, block)).collect()
+    }
+
+    /// The stored record of `block` beside the recurrence when the two differ.
+    fn deviation(stored: &Manager, rule: &Recurrence, block: u64) -> Option<(Option<Record>, Record)> {
+        let expected = rule.record(block);
+        let actual = stored_record(stored, block);
+        (actual.as_ref() != Some(&expected)).then_some((actual, expected))
+    }
+
+    /// Colors every DAG of `sample` with the committed search at k = 0..=3 and compares each chain descendant of the root with the recurrence.
+    fn check_sample(sample: Sample) -> Report {
+        let mut rng = Rng(sample.seed);
+        let mut report = Report::default();
+        let mut shown = 0;
+        for _ in 0..sample.dags {
+            let zone = 4 + rng.below(13);
+            let (spec, root) = random_zone_dag(&mut rng, zone);
+            let last = spec.len() as u64;
+            let Some((built, _)) = build(&spec, Some(root), &TKey::new()) else {
+                continue;
+            };
+
+            // Without a tip that descends from the root by chain there is one group and nothing to rank.
+            let tips = tip_set(&spec, last);
+            let subtree = chain_subtree(&spec, root);
+            if !tips.iter().any(|&tip| subtree[tip as usize]) {
+                continue;
+            }
+            report.dags += 1;
+
+            // The fills, each over its own tips.
+            let fills = match sample.fills {
+                Fills::Whole => vec![tips.clone()],
+                Fills::Resumed => {
+                    let first = root + 1 + rng.below(last - root - 1);
+                    let second = first + rng.below(last - first);
+                    vec![tip_set(&spec, first), tip_set(&spec, second), tips.clone()]
+                }
+            };
+
+            for k in 0..=3u16 {
+                let mut rule = Recurrence::new(&spec, root, &TKey::new());
+                rule.color(k);
+                let mgr = manager(&built, k, false, root);
+
+                // A fill that halts takes the whole DAG at this width.
+                if let Some(text) = fills.iter().find_map(|tips| fill(&mgr, tips).err()) {
+                    report.halts += 1;
+                    if report.halts <= sample.shown {
+                        println!("HALT {label} k={k} root={root} tips={fills:?} spec={spec:?} :: {text}", label = sample.label);
+                    }
+                    continue;
+                }
+
+                for block in root + 1..=last {
+                    if !rule.by_chain[block as usize] {
+                        continue;
+                    }
+                    let Some((actual, expected)) = deviation(&mgr, &rule, block) else {
+                        report.records += 1;
+                        continue;
+                    };
+                    match &actual {
+                        None => report.missing += 1,
+                        Some(record) if record.work < expected.work => report.below += 1,
+                        Some(record) if record.work > expected.work => report.above += 1,
+                        Some(_) => report.sets += 1,
+                    }
+                    if shown < sample.shown {
+                        shown += 1;
+                        println!(
+                            "{label} k={k} root={root} tips={fills:?} spec={spec:?}\n  stored {actual:?}\n  rule   {expected:?}",
+                            label = sample.label
+                        );
+                    }
+                }
+            }
+        }
+        assert!(report.dags >= sample.dags / 2, "too few DAGs reached the fill: {}", report.dags);
+        println!("{}: {report:?}", sample.label);
+        report
+    }
+
+    /// Runs `f` and returns the first line of its panic message instead of unwinding.
+    fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+        thread_local! {
+            static TEXT: RefCell<String> = const { RefCell::new(String::new()) };
+        }
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|info| {
+            let payload = info.payload();
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            TEXT.with(|cell| *cell.borrow_mut() = text.lines().next().unwrap_or("").to_string());
+        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        std::panic::set_hook(previous);
+        result.map_err(|_| TEXT.with(|cell| cell.borrow().clone()))
+    }
+
+    /// Stores and an executor for `spec`, with the header blue work of a block equal to its id.
+    fn build_executor(spec: &Spec) -> Executor {
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            for &(i, ref ps, sp, bits) in spec {
+                let parents: Vec<Hash> = ps.iter().copied().map(h).collect();
+                builder.add_block_with_selected_parent(DagBlock::new(h(i), parents.clone()), if sp == 0 { ORIGIN } else { h(sp) });
+                let mut header = Header::from_precomputed_hash(h(i), parents);
+                header.bits = bits;
+                header.blue_work = BlueWorkType::from_u64(i);
+                headers.insert(Arc::new(header));
+            }
+        }
+        Executor {
+            genesis_hash: h(1),
+            coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
+            headers_store: headers,
+            reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
+            relations_store: Arc::new(RwLock::new(relations)),
+            counters: Arc::new(DagknightCounters::new()),
+            umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+        }
     }
 }
