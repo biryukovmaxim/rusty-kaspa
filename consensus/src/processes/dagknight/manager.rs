@@ -2973,16 +2973,21 @@ mod anchor_search_probes {
     }
 
     // -----------------------------------------------------------------------
-    // Resumed fills, the bound and the frontier
+    // DAGs as a node meets them
     //
-    // Three shapes that the committed search does not handle. Each comes first on a small DAG and
-    // then at random:
-    //
-    // - a fill that resumes, behind a chain descendant that arrives late;
-    // - a heavy block below the recordless parent of a recorded parent, which the bound `u` misses;
-    // - an agreeing anchor below another block of the frontier, through blocks that do not agree,
-    //   which the frontier drops.
+    // Every DAG below is given by parent sets and bits. The node's code then supplies the rest:
+    // GHOSTDAG gives the header blue work that `check_blue_work` accepts, `dagknight()` picks the
+    // chain parent of every block, one executor keeps one coloring store while the DAG grows, and
+    // after every block `dagknight()` also runs over the current tips, as the virtual does. The
+    // records that these calls write are compared with the recurrence below, which is the
+    // committed rule by full scan.
     // -----------------------------------------------------------------------
+
+    use std::cmp::Ordering;
+
+    use crate::model::stores::ghostdag::{GhostdagStore, MemoryGhostdagStore};
+    use crate::model::stores::headers::HeaderStoreReader;
+    use crate::processes::ghostdag::protocol::GhostdagManager;
 
     /// Compact bits for work 256 (exponent 32, mantissa 2^16).
     const MID: u32 = 0x2000ffff;
@@ -2999,194 +3004,6 @@ mod anchor_search_probes {
         MemoryReachabilityStore,
     >;
 
-    // A chain descendant that the tips reach only through a block without a record.
-    //
-    // 1 ─ 2 = c ─┬─ 3 = N ─┬─ 4 = T1
-    //             │          ├─ 5 = T2
-    //             │          └─ 6 = u
-    //             └─ 9 = T
-    //
-    // 7 = r: parents [u, 1], chain parent 1. A DAG descendant of c without a committed record.
-    // 8 = X: parents [T1, r], chain parent T1.
-    //
-    // The first fill, tips [T1, T2, T], starts at the conflict genesis and colors N, T1, T2, T.
-    // Then u, r and X arrive. The second fill, tips [T2, T, X], resumes from the stored records.
-    // The walk from the tips skips r, which is not a chain descendant of c, so u lies in the future
-    // of no recorded block: a resumed fill can leave it without a record although it descends from
-    // c by chain. The search for X reaches u through r, and u agrees with X.
-    //
-    // Asserts that the resumed fill does not halt, and that it leaves the records of one fill from
-    // the empty store.
-    #[test]
-    fn test_resumed_fill_colors_late_chain_descendant() {
-        let spec: Spec = vec![
-            (1, vec![], 0, LOW),
-            (2, vec![1], 1, LOW),
-            (3, vec![2], 2, LOW),
-            (4, vec![3], 3, LOW),
-            (5, vec![3], 3, LOW),
-            (6, vec![3], 3, LOW),
-            (7, vec![6, 1], 1, LOW),
-            (8, vec![4, 7], 4, LOW),
-            (9, vec![2], 2, LOW),
-        ];
-        let (b, root) = build(&spec, Some(2), &TKey::new()).unwrap();
-        for k in 0..=3u16 {
-            // One fill from the empty store.
-            let whole = manager(&b, k, false, root);
-            fill(&whole, &[5, 9, 8]).unwrap();
-
-            // Two fills, as the node runs them while the conflict lasts.
-            let resumed = manager(&b, k, false, root);
-            fill(&resumed, &[4, 5, 9]).unwrap();
-            let second = fill(&resumed, &[5, 9, 8]);
-            assert!(second.is_ok(), "k={k}: the resumed fill halts: {second:?}");
-            assert_eq!(
-                records(&resumed, 9),
-                records(&whole, 9),
-                "k={k}: a resumed fill and one fill from the empty store leave different records"
-            );
-        }
-    }
-
-    // The DAG above through `dagknight()`: two calls on one executor, the second resuming from the
-    // records of the first. T is a child of the conflict genesis, so both calls find the same one.
-    //
-    //     dagknight([T1, T2, T])   colors N, T1, T2, T
-    //     dagknight([T2, T, X])    colors X
-    //
-    // Asserts that the second call does not halt, and that it returns the selected parent of one
-    // call from the empty store over the same tips.
-    #[test]
-    fn test_second_dagknight_call_matches_one_call() {
-        let spec: Spec = vec![
-            (1, vec![], 0, LOW),
-            (2, vec![1], 1, LOW),
-            (3, vec![2], 2, LOW),
-            (4, vec![3], 3, LOW),
-            (5, vec![3], 3, LOW),
-            (6, vec![3], 3, LOW),
-            (7, vec![6, 1], 1, LOW),
-            (8, vec![4, 7], 4, LOW),
-            (9, vec![2], 2, LOW),
-        ];
-        let whole = catch_panic(|| build_executor(&spec).dagknight(&[h(5), h(9), h(8)]));
-
-        let executor = build_executor(&spec);
-        let first = catch_panic(|| executor.dagknight(&[h(4), h(5), h(9)]));
-        if let Err(text) = first {
-            panic!("dagknight([T1, T2, T]) halts: {text}");
-        }
-        let second = catch_panic(|| executor.dagknight(&[h(5), h(9), h(8)]));
-
-        let second = match second {
-            Ok(data) => data,
-            Err(text) => panic!("dagknight([T2, T, X]) halts on the second call: {text}"),
-        };
-        let whole = match whole {
-            Ok(data) => data,
-            Err(text) => panic!("dagknight([T2, T, X]) halts on an empty store: {text}"),
-        };
-        assert_eq!(
-            second.selected_parent, whole.selected_parent,
-            "the second call and one call from the empty store select different parents"
-        );
-    }
-
-    // The bound `u` against a heavy block below the recordless parent of a recorded parent.
-    //
-    // 1 ─┬─ 2 = c ──┬─ 5 = a ── 6 = g ──┐        c: conflict genesis
-    //    │          │            │      ├─ 8 = X   parents [g, b], chain parent g
-    //    │          ├─ 7 = b ────┼──────┘         work 256
-    //    │          │            │
-    //    └─ 3 = q ── 4 = p ──────┘               p: parents [c, q], chain parent q, work 4096
-    //                                          p is in the zone without a record
-    // 9 = T: second tip
-    //
-    // Header blue work: p 100, every other block its number. Work 2 everywhere but p (4096) and
-    // b (256).
-    //
-    // g anchors at c with the packet [p, a]: 4102 with its own work. Both parents of X carry a
-    // record, so the bound u comes from their stored H. A packet of X can hold p, which lies below
-    // a parent of g that has no record: H(g) bounds p only if it covers the parents without a
-    // record. With H(g) at 2 the bound is 256, the incumbent g scores 4102, and the peak 4 plus
-    // three times 256 ends the search before c is scored.
-    //
-    // Asserts search value == full-scan value at k = 2. The full scan anchors X at c with
-    // [p, b, g]: 4356.
-    #[test]
-    fn test_bound_covers_heavy_block_below_recorded_parent() {
-        let spec: Spec = vec![
-            (1, vec![], 0, LOW),
-            (2, vec![1], 1, LOW),
-            (3, vec![1], 1, LOW),
-            (4, vec![2, 3], 3, HIGH),
-            (5, vec![2], 2, LOW),
-            (6, vec![4, 5], 5, LOW),
-            (7, vec![2], 2, MID),
-            (8, vec![6, 7], 6, LOW),
-            (9, vec![2], 2, LOW),
-        ];
-        let t: TKey = [(4, 100)].into_iter().collect();
-        let (got, best) = rooted("heavy block below a recorded parent", &spec, 2, 8, &t);
-        assert_eq!(got, best, "search value {got}, full scan value {best}");
-    }
-
-    // An agreeing anchor that lies below another block of the frontier, through blocks that do not
-    // agree. Every block carries a record and has work 2.
-    //
-    // 1 ─ 2 = c ─┬─ 3 ─ 4 ─ 5 ─ 6 = h3
-    //             │                 │
-    //             └─ 7 ─┬─ 8 = z ───┤        z, z2: parents [7, 6], chain parent 7
-    //                   └─ 9 = z2 ──┤
-    // 3 ─ 10 ─ 11 = a:  parents [10, 8], chain parent 10
-    // 12 = X:  parents [a, z2], chain parent a.  13 = T: parent 7, second tip.
-    //
-    // For X the frontier holds a, c and h3: a agrees; z2 does not agree, and behind it lie 7, which
-    // does not agree either, then c and h3. h3 lies below a through z, so h3 is not a maximal parent
-    // of the frontier. The walk from a follows agreeing parents only, so it does not reach h3
-    // through z either.
-    //
-    // a anchors at h3 with the packet [z]: 14 with its own work. As the anchor of X, h3 takes the
-    // packet [a, z2, z]: 16 before its own work, against 14 for a.
-    //
-    // Asserts search value == full-scan value at k = 2.
-    #[test]
-    fn test_agreeing_anchor_below_another_frontier_block_is_scored() {
-        let spec: Spec = vec![
-            (1, vec![], 0, LOW),
-            (2, vec![1], 1, LOW),
-            (3, vec![2], 2, LOW),
-            (4, vec![3], 3, LOW),
-            (5, vec![4], 4, LOW),
-            (6, vec![5], 5, LOW),
-            (7, vec![2], 2, LOW),
-            (8, vec![7, 6], 7, LOW),
-            (9, vec![7, 6], 7, LOW),
-            (10, vec![3], 3, LOW),
-            (11, vec![10, 8], 10, LOW),
-            (12, vec![11, 9], 11, LOW),
-            (13, vec![7], 7, LOW),
-        ];
-        let (got, best) = rooted("agreeing anchor below another frontier block", &spec, 2, 12, &TKey::new());
-        assert_eq!(got, best, "search value {got}, full scan value {best}");
-    }
-
-    // Random DAGs with blocks without a record, one fill from the empty store, k = 0..=3. Every
-    // chain descendant of the conflict genesis must get the record of the recurrence.
-    #[test]
-    fn test_search_matches_recurrence_with_recordless_blocks() {
-        let report = check_sample(Sample { label: "one fill", dags: 4000, seed: 0x1190_a301, fills: Fills::Whole, shown: 6 });
-        assert!(report.is_clean(), "{report:#?}");
-    }
-
-    // The same DAGs in three fills over growing tip sets, as the node colors a conflict that lasts.
-    #[test]
-    fn test_search_matches_recurrence_across_resumed_fills() {
-        let report = check_sample(Sample { label: "three fills", dags: 4000, seed: 0x1190_a302, fills: Fills::Resumed, shown: 6 });
-        assert!(report.is_clean(), "{report:#?}");
-    }
-
     /// One stored record, reduced to what the comparisons read.
     #[derive(Debug, PartialEq, Eq)]
     struct Record {
@@ -3196,55 +3013,6 @@ mod anchor_search_probes {
         work: BlueWorkType,
         /// The ids of its blue set.
         blues: Vec<u64>,
-    }
-
-    /// How a sample is colored and reported.
-    struct Sample {
-        /// Name on the printed summary line.
-        label: &'static str,
-        /// Number of DAGs to draw.
-        dags: usize,
-        /// Seed of the generator.
-        seed: u64,
-        /// Fills per DAG.
-        fills: Fills,
-        /// How many deviations and halts to print.
-        shown: usize,
-    }
-
-    /// How many fills a sample runs per DAG.
-    #[derive(Clone, Copy)]
-    enum Fills {
-        /// One fill from the empty store, over all tips.
-        Whole,
-        /// Three fills over growing tip sets, the last one over all tips.
-        Resumed,
-    }
-
-    /// What a sample found.
-    #[derive(Debug, Default, PartialEq, Eq)]
-    struct Report {
-        /// DAGs that reached the fill.
-        dags: usize,
-        /// Records equal to the recurrence.
-        records: usize,
-        /// Chain descendants of the root left without a record.
-        missing: usize,
-        /// Fills that halted.
-        halts: usize,
-        /// Records with less work than the recurrence: the search stopped early.
-        below: usize,
-        /// Records with more work than the recurrence: the recurrence missed a candidate.
-        above: usize,
-        /// Records with the work of the recurrence and another blue set.
-        sets: usize,
-    }
-
-    impl Report {
-        /// Whether every record equals the recurrence.
-        fn is_clean(&self) -> bool {
-            self.missing + self.halts + self.below + self.above + self.sets == 0
-        }
     }
 
     /// The committed rule by full scan over a DAG with the conflict genesis `root`.
@@ -3524,110 +3292,6 @@ mod anchor_search_probes {
         (spec, root)
     }
 
-    /// The stored record of `block` with its whole blue set, or `None` when it has none.
-    fn stored_record(mgr: &Manager, block: u64) -> Option<Record> {
-        if !mgr.has(h(block)) {
-            return None;
-        }
-
-        // The block, the blues of its record and those of every anchor down to the root.
-        let mut blues = vec![block];
-        let mut current = block;
-        while current != id(&mgr.root) {
-            let cd = mgr.get_data(h(current)).unwrap();
-            blues.extend(ids(cd.blues.iter().copied()));
-            current = id(&cd.selected_anchor);
-        }
-        blues.sort_unstable();
-        Some(Record { block, work: mgr.get_data(h(block)).unwrap().blue_work, blues })
-    }
-
-    /// The records of the blocks `2..=last` that have one, in id order.
-    fn records(mgr: &Manager, last: u64) -> Vec<Record> {
-        (2..=last).filter_map(|block| stored_record(mgr, block)).collect()
-    }
-
-    /// The stored record of `block` beside the recurrence when the two differ.
-    fn deviation(stored: &Manager, rule: &Recurrence, block: u64) -> Option<(Option<Record>, Record)> {
-        let expected = rule.record(block);
-        let actual = stored_record(stored, block);
-        (actual.as_ref() != Some(&expected)).then_some((actual, expected))
-    }
-
-    /// Colors every DAG of `sample` with the committed search at k = 0..=3 and compares each chain descendant of the root with the recurrence.
-    fn check_sample(sample: Sample) -> Report {
-        let mut rng = Rng(sample.seed);
-        let mut report = Report::default();
-        let mut shown = 0;
-        for _ in 0..sample.dags {
-            let zone = 4 + rng.below(13);
-            let (spec, root) = random_zone_dag(&mut rng, zone);
-            let last = spec.len() as u64;
-            let Some((built, _)) = build(&spec, Some(root), &TKey::new()) else {
-                continue;
-            };
-
-            // Without a tip that descends from the root by chain there is one group and nothing to rank.
-            let tips = tip_set(&spec, last);
-            let subtree = chain_subtree(&spec, root);
-            if !tips.iter().any(|&tip| subtree[tip as usize]) {
-                continue;
-            }
-            report.dags += 1;
-
-            // The fills, each over its own tips.
-            let fills = match sample.fills {
-                Fills::Whole => vec![tips.clone()],
-                Fills::Resumed => {
-                    let first = root + 1 + rng.below(last - root - 1);
-                    let second = first + rng.below(last - first);
-                    vec![tip_set(&spec, first), tip_set(&spec, second), tips.clone()]
-                }
-            };
-
-            for k in 0..=3u16 {
-                let mut rule = Recurrence::new(&spec, root, &TKey::new());
-                rule.color(k);
-                let mgr = manager(&built, k, false, root);
-
-                // A fill that halts takes the whole DAG at this width.
-                if let Some(text) = fills.iter().find_map(|tips| fill(&mgr, tips).err()) {
-                    report.halts += 1;
-                    if report.halts <= sample.shown {
-                        println!("HALT {label} k={k} root={root} tips={fills:?} spec={spec:?} :: {text}", label = sample.label);
-                    }
-                    continue;
-                }
-
-                for block in root + 1..=last {
-                    if !rule.by_chain[block as usize] {
-                        continue;
-                    }
-                    let Some((actual, expected)) = deviation(&mgr, &rule, block) else {
-                        report.records += 1;
-                        continue;
-                    };
-                    match &actual {
-                        None => report.missing += 1,
-                        Some(record) if record.work < expected.work => report.below += 1,
-                        Some(record) if record.work > expected.work => report.above += 1,
-                        Some(_) => report.sets += 1,
-                    }
-                    if shown < sample.shown {
-                        shown += 1;
-                        println!(
-                            "{label} k={k} root={root} tips={fills:?} spec={spec:?}\n  stored {actual:?}\n  rule   {expected:?}",
-                            label = sample.label
-                        );
-                    }
-                }
-            }
-        }
-        assert!(report.dags >= sample.dags / 2, "too few DAGs reached the fill: {}", report.dags);
-        println!("{}: {report:?}", sample.label);
-        report
-    }
-
     /// Runs `f` and returns the first line of its panic message instead of unwinding.
     fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
         thread_local! {
@@ -3648,31 +3312,474 @@ mod anchor_search_probes {
         result.map_err(|_| TEXT.with(|cell| cell.borrow().clone()))
     }
 
-    /// Stores and an executor for `spec`, with the header blue work of a block equal to its id.
-    fn build_executor(spec: &Spec) -> Executor {
-        let mut reachability = MemoryReachabilityStore::new();
-        let mut relations = MemoryRelationsStore::new();
-        let headers = Arc::new(MemoryHeaderStore::new());
-        {
-            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
-            builder.init();
-            for &(i, ref ps, sp, bits) in spec {
-                let parents: Vec<Hash> = ps.iter().copied().map(h).collect();
-                builder.add_block_with_selected_parent(DagBlock::new(h(i), parents.clone()), if sp == 0 { ORIGIN } else { h(sp) });
-                let mut header = Header::from_precomputed_hash(h(i), parents);
-                header.bits = bits;
-                header.blue_work = BlueWorkType::from_u64(i);
-                headers.insert(Arc::new(header));
+    /// What the node wrote, over one DAG or over a sample.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Written {
+        /// Records equal to the recurrence.
+        equal: usize,
+        /// Records under a root above the genesis.
+        above_genesis: usize,
+        /// Records with less work than the recurrence.
+        below: usize,
+        /// Records with more work than the recurrence.
+        above: usize,
+        /// Records with the work of the recurrence and another blue set.
+        sets: usize,
+    }
+
+    impl Written {
+        /// Whether every record equals the recurrence.
+        fn is_clean(&self) -> bool {
+            self.below + self.above + self.sets == 0
+        }
+
+        fn add(&mut self, other: &Written) {
+            self.equal += other.equal;
+            self.above_genesis += other.above_genesis;
+            self.below += other.below;
+            self.above += other.above;
+            self.sets += other.sets;
+        }
+    }
+
+    /// GHOSTDAG over the node's stores, for the header blue work.
+    type Topology =
+        GhostdagManager<MemoryGhostdagStore, MemoryRelationsStore, MTReachabilityService<MemoryReachabilityStore>, MemoryHeaderStore>;
+
+    /// An executor over stores that grow one block at a time, as a node's do.
+    struct Node {
+        reachability: Arc<RwLock<MemoryReachabilityStore>>,
+        relations: Arc<RwLock<MemoryRelationsStore>>,
+        topology_store: Arc<MemoryGhostdagStore>,
+        topology: Topology,
+        headers: Arc<MemoryHeaderStore>,
+        executor: Executor,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            use kaspa_consensus_core::config::params::MAINNET_PARAMS as P;
+            let reachability = Arc::new(RwLock::new(MemoryReachabilityStore::new()));
+            let relations = Arc::new(RwLock::new(MemoryRelationsStore::new()));
+            DagBuilder::new(&mut *reachability.write(), &mut *relations.write()).init();
+            let headers = Arc::new(MemoryHeaderStore::new());
+            let topology_store = Arc::new(MemoryGhostdagStore::new());
+            let topology = GhostdagManager::new(
+                h(1),
+                P.ghostdag_k(),
+                topology_store.clone(),
+                relations.read().clone(),
+                headers.clone(),
+                MTReachabilityService::new(reachability.clone()),
+            );
+            topology_store.insert(h(1), Arc::new(topology.genesis_ghostdag_data())).unwrap();
+            let executor = Executor {
+                genesis_hash: h(1),
+                coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
+                headers_store: headers.clone(),
+                reachability_service: MTReachabilityService::new(reachability.clone()),
+                relations_store: relations.clone(),
+                counters: Arc::new(DagknightCounters::new()),
+                umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+            };
+            Self { reachability, relations, topology_store, topology, headers, executor }
+        }
+
+        /// The header blue work of block `i` with `parents`: the blue work of its GHOSTDAG data,
+        /// which is what the node checks the header against.
+        fn blue_work(&self, i: u64, parents: &[Hash]) -> BlueWorkType {
+            let data = self.topology.ghostdag(parents);
+            let work = data.blue_work;
+            self.topology_store.insert(h(i), Arc::new(data)).unwrap();
+            work
+        }
+
+        /// The chain parent `dagknight()` selects for a block with `parents`. `Err` is the first
+        /// line of the panic: the node halts there.
+        fn order(&self, parents: &[Hash]) -> Result<Hash, String> {
+            if parents.is_empty() {
+                return Ok(ORIGIN);
+            }
+            catch_panic(|| self.executor.dagknight(parents)).map(|data| data.selected_parent)
+        }
+
+        fn add(&self, i: u64, parents: &[Hash], sp: Hash) {
+            DagBuilder::new(&mut *self.reachability.write(), &mut *self.relations.write())
+                .add_block_with_selected_parent(DagBlock::new(h(i), parents.to_vec()), sp);
+        }
+
+        /// The header blue work of every block, as the table the recurrence reads it.
+        fn keys(&self, last: u64) -> TKey {
+            (1..=last).map(|i| (i, self.headers.get_header(h(i)).unwrap().blue_work.as_u64())).collect()
+        }
+    }
+
+    /// Builds `blocks` (id, parents, bits) in id order and gives every block the header blue work
+    /// and the chain parent that the node's code selects for it. Returns the spec built so far and
+    /// the block at which `dagknight()` halted.
+    fn order_by_protocol(blocks: &[(u64, Vec<u64>, u32)]) -> (Spec, Option<(u64, String)>, Node) {
+        let node = Node::new();
+        let mut spec: Spec = Vec::new();
+        let mut has_child = vec![false; blocks.len() + 1];
+        for &(i, ref parents, bits) in blocks {
+            let hashes: Vec<Hash> = parents.iter().copied().map(h).collect();
+            let mut header = Header::from_precomputed_hash(h(i), hashes.clone());
+            header.bits = bits;
+            if !parents.is_empty() {
+                header.blue_work = node.blue_work(i, &hashes);
+            }
+            node.headers.insert(Arc::new(header));
+            let sp = match node.order(&hashes) {
+                Ok(sp) => sp,
+                Err(text) => return (spec, Some((i, text)), node),
+            };
+            node.add(i, &hashes, sp);
+            for &p in parents {
+                has_child[p as usize] = true;
+            }
+            spec.push((i, parents.clone(), if sp == ORIGIN { 0 } else { id(&sp) }, bits));
+
+            // The virtual: the node orders the current tips after every header as well.
+            let tips: Vec<Hash> = (1..=i).filter(|&b| !has_child[b as usize]).map(h).collect();
+            if let Err(text) = node.order(&tips) {
+                return (spec, Some((i, format!("over the tips after it: {text}"))), node);
             }
         }
-        Executor {
-            genesis_hash: h(1),
-            coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
-            headers_store: headers,
-            reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
-            relations_store: Arc::new(RwLock::new(relations)),
-            counters: Arc::new(DagknightCounters::new()),
-            umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+        (spec, None, node)
+    }
+
+    /// The records that the node's own `dagknight()` calls wrote while the DAG grew, each against
+    /// the recurrence for its root and its width.
+    fn written_by_node(spec: &Spec, node: &Node, label: &str, shown: usize) -> Written {
+        let t = node.keys(spec.len() as u64);
+        let mut written = Written::default();
+        let mut rules: HashMap<(u64, u16), Recurrence> = HashMap::new();
+        for (key, data) in node.executor.coloring_store.probe_entries() {
+            if key.free_search {
+                continue;
+            }
+            let (root, block, k) = (id(&key.root_hash), id(&key.pov_hash), key.k);
+            if root == block {
+                continue;
+            }
+            written.above_genesis += (root != 1) as usize;
+            let rule = rules.entry((root, k)).or_insert_with(|| {
+                let mut rule = Recurrence::new(spec, root, &t);
+                rule.color(k);
+                rule
+            });
+            if !rule.by_chain[block as usize] {
+                continue;
+            }
+            // The block, the blues of its record and those of every anchor down to the root.
+            let mut blues = vec![block];
+            let mut current = block;
+            while current != root {
+                let cd = node.executor.coloring_store.get_data(ConflictZoneColoringKey::new(h(root), h(current), k, false)).unwrap();
+                blues.extend(ids(cd.blues.iter().copied()));
+                current = id(&cd.selected_anchor);
+            }
+            blues.sort_unstable();
+            let actual = Record { block, work: data.blue_work, blues };
+            let expected = rule.record(block);
+            if actual == expected {
+                written.equal += 1;
+                continue;
+            }
+            match actual.work.cmp(&expected.work) {
+                Ordering::Less => written.below += 1,
+                Ordering::Greater => written.above += 1,
+                Ordering::Equal => written.sets += 1,
+            }
+            if written.below + written.above + written.sets <= shown {
+                let (bound, heaviest, heaviest_block) = bound_and_heaviest(node, root, block, k);
+                println!(
+                    "{label}, node record k={k} root={root} block={block}: bound {bound}, heaviest other block of the zone past \
+                     {heaviest_block} with {heaviest} | rule anchor {} packet {:?}\n  stored {actual:?}\n  rule   {expected:?}\n  spec   {spec:?}",
+                    rule.anchor[block as usize], rule.packet[block as usize]
+                );
+            }
         }
+        written
+    }
+
+    /// For `block` under `root` at width `k`, over the stores as the node holds them: the bound
+    /// `u` that the search takes for the block, and the heaviest other block of its zone past
+    /// with its work.
+    fn bound_and_heaviest(node: &Node, root: u64, block: u64, k: u16) -> (BlueWorkType, BlueWorkType, u64) {
+        let reach = node.executor.reachability_service.clone();
+        let mgr = ConflictZoneManager::new(
+            k,
+            h(root),
+            node.executor.coloring_store.clone(),
+            node.headers.clone(),
+            FutureIntersectRelations::new(node.relations.read().clone(), reach.clone(), h(root)),
+            reach,
+        );
+        let parents: Vec<Hash> = mgr.relations_store.get_parents(h(block)).unwrap().iter().copied().collect();
+        // The bound covers the packets, which never hold the target itself.
+        let (heaviest, heaviest_block) =
+            TopologyIterator::new(&[h(root)], &[h(block)], &*node.headers, &mgr.relations_store, &mgr.reachability_service)
+                .filter(|y| *y != h(block))
+                .map(|y| (mgr.block_work(y), id(&y)))
+                .max()
+                .unwrap();
+        (mgr.past_work_bound(&parents), heaviest, heaviest_block)
+    }
+
+    /// The node's records over random DAGs. Returns what the node wrote, the DAGs on which
+    /// `dagknight()` halted and the zone blocks that end outside the root's chain.
+    fn node_on_random_dags(label: &str, dags: usize, seed: u64, uniform: bool, shown: usize) -> (Written, usize, usize) {
+        let mut rng = Rng(seed);
+        let mut written = Written::default();
+        let (mut halts, mut recordless) = (0usize, 0usize);
+        for _ in 0..dags {
+            let zone = 4 + rng.below(13);
+            let (drawn, _) = random_zone_dag(&mut rng, zone);
+            let blocks: Vec<(u64, Vec<u64>, u32)> =
+                drawn.iter().map(|&(i, ref ps, _, bits)| (i, ps.clone(), if uniform { LOW } else { bits })).collect();
+            let (spec, halt, node) = order_by_protocol(&blocks);
+            if let Some((i, text)) = halt {
+                halts += 1;
+                if halts <= shown {
+                    println!("HALT dagknight() at block {i} of the DAG {drawn:?} :: {text}");
+                }
+            }
+            let last = spec.len() as u64;
+            let tips = tip_set(&spec, last);
+            if tips.len() >= 2 {
+                let root = lcca(&spec, &tips);
+                let subtree = chain_subtree(&spec, root);
+                recordless += (root + 1..=last).filter(|&b| !subtree[b as usize] && reachable(&spec, &[b], root)).count();
+            }
+            written.add(&written_by_node(&spec, &node, label, shown));
+        }
+        println!(
+            "{label}: {dags} DAGs | records the node wrote {written:?} | dagknight() halts on {halts} DAGs | zone blocks outside \
+             the root's chain: {recordless}"
+        );
+        (written, halts, recordless)
+    }
+
+    /// Builds the DAG `parents` through the node and prints the chain parent of every block, the
+    /// halt if there is one, and what the node wrote against the rule.
+    fn node_on_dag(name: &str, parents: &[Vec<u64>], bits: &[u32], shown: usize) -> (Spec, Option<(u64, String)>, Written) {
+        let (spec, halt, node) = order_by_protocol(&blocks_of(parents, bits));
+        let chosen: Vec<String> = spec.iter().skip(1).map(|&(i, _, sp, _)| format!("{i}:{sp}")).collect();
+        println!("{name}: chain parent per block [{}]", chosen.join(" "));
+        if let Some((i, text)) = &halt {
+            println!("{name}: dagknight() halts at block {i} :: {text}");
+        }
+        if let Some((built, root)) = build(&spec, None, &node.keys(spec.len() as u64)) {
+            // `check_parents_incest` rejects a header whose parents are not an antichain.
+            for &(i, ref ps, _, _) in &spec {
+                for &p in ps {
+                    for &q in ps {
+                        assert!(
+                            p == q || !built.reach.is_dag_ancestor_of(h(p), h(q)),
+                            "{name}: block {i} has a parent set that the node rejects"
+                        );
+                    }
+                }
+            }
+            let tips = tip_set(&spec, spec.len() as u64);
+            let subtree = chain_subtree(&spec, root);
+            let recordless = (root + 1..=spec.len() as u64).filter(|&b| !subtree[b as usize] && reachable(&spec, &[b], root)).count();
+            println!("{name}: conflict genesis {root}, tips {tips:?}, zone blocks outside its chain: {recordless}");
+        }
+        let written = written_by_node(&spec, &node, name, shown);
+        println!("{name}: records the node wrote {written:?}");
+        (spec, halt, written)
+    }
+
+    /// The blocks of a DAG given by parent sets, in id order.
+    fn blocks_of(parents: &[Vec<u64>], bits: &[u32]) -> Vec<(u64, Vec<u64>, u32)> {
+        parents.iter().enumerate().map(|(i, ps)| (i as u64 + 1, ps.clone(), bits[i])).collect()
+    }
+
+    /// Compact bits of a block with the work `work`: mantissa 2^24 / (`work` + 1) at exponent 32,
+    /// which is exact when `work` + 1 is a power of two.
+    fn bits_of(work: u64) -> u32 {
+        0x2000_0000 | (16_777_216 / (work + 1)) as u32
+    }
+
+    // F1 as a node meets it. One bits value for every header, parent sets only.
+    //
+    // 1 ─ 2 = c ─┬─ 3 = N ─┬─ 4 = T1 ─ 5 = T2 ─ 15 .. 21 = T3 .. T9 ─────┐
+    //    │       │          └─────────────────────────────┐               │
+    //    │       └─ 6 = T ────────────────────────────────┼───────────────┼─ 23 = B2
+    //    └─ 8 ─ 9 ─ 10 ─ 11 ─ 12 ── 14 = r: parents [13, 12] ────────────┤
+    //                              13 = u: parent N, arrives late        │
+    //                                            22 = X: parents [21, 14] ┘
+    //
+    // 7 = B1: parents [4, 5, 6]. It is the first block whose parents meet at c, so the node colors
+    // N, T1, T2, T under c. u arrives after it, and r takes its chain to 12, outside c: u lies in
+    // the future of no recorded block. At X the protocol keeps the chain on 21. At B2 the node
+    // orders the tips [T, X] under c again: the walk for X meets u, which agrees, and reads the
+    // record that the resumed fill did not write.
+    //
+    // Asserts that `dagknight()` does not halt. It halts at 23 on this head.
+    #[test]
+    fn test_node_does_not_halt_on_a_protocol_ordered_dag() {
+        let parents: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![3],
+            vec![2],
+            vec![4, 5, 6],
+            vec![1],
+            vec![8],
+            vec![9],
+            vec![10],
+            vec![11],
+            vec![3],
+            vec![13, 12],
+            vec![5],
+            vec![15],
+            vec![16],
+            vec![17],
+            vec![18],
+            vec![19],
+            vec![20],
+            vec![21, 14],
+            vec![6, 22],
+        ];
+        let (_, halt, _) = node_on_dag("F1 as a node meets it", &parents, &vec![LOW; parents.len()], 4);
+        assert!(halt.is_none(), "dagknight() halts at block {} :: {}", halt.as_ref().unwrap().0, halt.as_ref().unwrap().1);
+    }
+
+    // The bound `u` as a node meets it. `h` merges `c` with a block outside the zone and keeps
+    // its chain there, so it gets no record under `c`. At `g = [h, a8]` the protocol keeps the
+    // chain on `a8`. For `X = [g, t]` the search takes the bound from the records of `g` and `t`,
+    // and both skip `h`.
+    //
+    // 1 ─┬─ 2 = c ─┬─ 5 .. 12 = a1 .. a8 ── 13 = g ──┐
+    //    │         ├─ 14 = t ───────────────────────┼─ 15 = X
+    //    │         └─ 16 = T: second tip            │
+    //    └─ 3 ── 4 = h: work 15 ────────────────────┘
+    //
+    // Asserts that the bound covers the heaviest other block of the zone past of `X`. On this head
+    // it is 2 against 15 at k = 0 and at k = 1. The records that the node writes for this DAG
+    // equal the rule.
+    #[test]
+    fn test_bound_the_node_takes_covers_the_heaviest_block() {
+        let parents: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![1],
+            vec![1],
+            vec![2, 3],
+            vec![2],
+            vec![5],
+            vec![6],
+            vec![7],
+            vec![8],
+            vec![9],
+            vec![10],
+            vec![11],
+            vec![4, 12],
+            vec![2],
+            vec![13, 14],
+            vec![2],
+        ];
+        let mut bits = vec![LOW; parents.len()];
+        bits[3] = bits_of(15);
+        let (spec, halt, node) = order_by_protocol(&blocks_of(&parents, &bits));
+        assert!(halt.is_none(), "dagknight() halts at block {} :: {}", halt.as_ref().unwrap().0, halt.as_ref().unwrap().1);
+        let sp = |b: u64| spec[b as usize - 1].2;
+        assert_eq!([sp(4), sp(13), sp(15)], [3, 12, 13], "the protocol picks other chain parents");
+        let mut failures = Vec::new();
+        for k in 0..=1u16 {
+            let (bound, heaviest, heaviest_block) = bound_and_heaviest(&node, 2, 15, k);
+            println!(
+                "bound the node takes at k={k}: {bound}; heaviest other block of the zone past: {heaviest_block} with {heaviest}"
+            );
+            if bound < heaviest {
+                failures.push(format!("k={k}: the bound is {bound} and block {heaviest_block} of the zone past has {heaviest}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // An 18-block DAG of the random run below, with its drawn bits (four work levels). Through the
+    // node it gives six records below the rule: at k = 2 and at k = 3, for blocks 14 and 16 the
+    // rule anchors at 4 with the packet [10, 12, 9] or [10, 12, 9, 8], and block 18 inherits. The
+    // bound holds everywhere in this DAG: block 4 agrees and lies below the frontier block 12
+    // through blocks that do not agree, and the search never scores it.
+    //
+    // Asserts that every record the node wrote equals the rule.
+    #[test]
+    fn test_records_the_node_writes_match_the_rule() {
+        let parents: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![3],
+            vec![1],
+            vec![1],
+            vec![4, 6],
+            vec![4, 6, 7],
+            vec![5, 8, 9],
+            vec![10],
+            vec![5, 7, 8],
+            vec![11, 12],
+            vec![10, 12],
+            vec![13, 14],
+            vec![10, 12],
+            vec![13, 16],
+            vec![11, 14, 16],
+        ];
+        let bits = [LOW, LOW, LOW, LOW, MID, MID, MID, MID, HIGH, LOW, MID, HIGH, HUGE, LOW, HIGH, HIGH, LOW, HUGE];
+        let (_, halt, written) = node_on_dag("18-block DAG of the random run", &parents, &bits, 8);
+        assert!(halt.is_none(), "dagknight() halts at block {} :: {}", halt.as_ref().unwrap().0, halt.as_ref().unwrap().1);
+        assert!(written.is_clean(), "the node wrote {written:?}");
+    }
+
+    // The DAGs of `random_zone_dag`, through the node. Two settings: one bits value for every
+    // header, and four work levels.
+    //
+    // Asserts that `dagknight()` does not halt and that every record the node wrote equals the
+    // rule.
+    #[test]
+    fn test_random_dags_through_the_node() {
+        let mut failures = Vec::new();
+        for (label, seed, uniform) in [("one bits value", 0x1190_a401u64, true), ("four work levels", 0x1190_a403, false)] {
+            let (written, halts, _) = node_on_random_dags(label, 20_000, seed, uniform, 3);
+            if halts > 0 {
+                failures.push(format!("{label}: dagknight() halted on {halts} DAGs"));
+            }
+            if !written.is_clean() {
+                failures.push(format!("{label}: the node wrote {written:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // The chain parents that the protocol picks on the parent sets of the fixtures that the first
+    // version of this branch gave by hand. Prints; asserts nothing.
+    #[test]
+    fn test_protocol_order_on_the_fixture_shapes() {
+        let f3 = vec![
+            vec![],
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+            vec![5],
+            vec![2],
+            vec![7, 6],
+            vec![7, 6],
+            vec![3],
+            vec![10, 8],
+            vec![11, 9],
+            vec![7],
+        ];
+        node_on_dag("F3 fixture, parent sets", &f3, &[LOW; 13], 6);
+        let f2 = vec![vec![], vec![1], vec![1], vec![2, 3], vec![2], vec![4, 5], vec![2], vec![6, 7], vec![2]];
+        let mut heavy = vec![LOW; 9];
+        heavy[3] = MID;
+        node_on_dag("F2 fixture, parent sets, p at work 256", &f2, &heavy, 6);
     }
 }
