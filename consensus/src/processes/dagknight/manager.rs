@@ -11,7 +11,7 @@ use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashExtensions, BlockHashes},
 };
-use kaspa_database::prelude::StoreError;
+use kaspa_database::prelude::{BatchDbWriter, StoreError};
 use kaspa_hashes::Hash;
 use num_traits::Zero;
 use rocksdb::WriteBatch;
@@ -196,10 +196,10 @@ impl<
         let version = self.coloring_store.allocate_version()?;
         match &self.tree_store {
             Some(tree) => {
-                let state = self.state_of(pov_hash, &coloring, version, tree.as_ref());
+                let state = self.state_of(pov_hash, &coloring, version.get(), tree.as_ref());
                 let mut batch = WriteBatch::default();
-                self.coloring_store.insert_into(&mut batch, key, coloring, version)?;
-                tree.publish_joined(self.k, state, &mut batch)?;
+                self.coloring_store.insert_into(&mut BatchDbWriter::new(&mut batch), key, coloring, version)?;
+                tree.publish_and_commit(self.k, state, batch)?;
                 Ok(())
             }
             None => self.coloring_store.insert(key, coloring, version),
@@ -1693,12 +1693,7 @@ mod tests {
             unimplemented!()
         }
 
-        fn publish_joined(
-            &self,
-            _k: KType,
-            _publish: PublishedVersion<Hash, SignedWork>,
-            _batch: &mut WriteBatch,
-        ) -> StoreResult<u64> {
+        fn publish_and_commit(&self, _k: KType, _publish: PublishedVersion<Hash, SignedWork>, _batch: WriteBatch) -> StoreResult<u64> {
             Err(StoreError::KeyAlreadyExists("refused".to_string()))
         }
     }
@@ -1787,9 +1782,9 @@ mod tests {
         }
 
         // A re-visit burns no id and rebuilds nothing: `init_root` colors the root once.
-        let probe = stores.coloring_store.allocate_version().unwrap();
+        let probe = stores.coloring_store.allocate_version().unwrap().get();
         manager.init_root();
-        assert_eq!(stores.coloring_store.allocate_version().unwrap(), probe + 1, "a re-visit burns no id");
+        assert_eq!(stores.coloring_store.allocate_version().unwrap().get(), probe + 1, "a re-visit burns no id");
         assert_eq!(stores.tree_store.resolve_anchor(&key_g).unwrap(), Some(id_g), "the genesis registration stands");
     }
 
