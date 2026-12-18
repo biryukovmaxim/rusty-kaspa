@@ -58,6 +58,17 @@ impl<T, S> DbUmcTreeStore<T, S> {
         self.anchors.reserve()
     }
 
+    /// Put the marker of `id` into `writer`: the batch that carries it
+    /// makes the id durable.
+    pub(crate) fn mark_id_into(&self, writer: &mut impl DbWriter, id: ReservedId) -> StoreResult<()> {
+        self.anchors.mark_into(writer, id)
+    }
+
+    /// Delete the marker of `version` into `writer`; an already-absent marker is a no-op.
+    pub(crate) fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        self.anchors.delete_marker_into(writer, version)
+    }
+
     /// Commit `batch`, whoever built it.
     pub(crate) fn write(&self, batch: WriteBatch) -> StoreResult<()> {
         self.db.write(batch).map_err(StoreError::DbError)
