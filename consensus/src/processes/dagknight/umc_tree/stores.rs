@@ -13,12 +13,14 @@
 //! The open builder's working buffer never enters the store, so eviction
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
 //! shared with the coloring store; a read refills that map's own cache.
+//!
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, ReservedId, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, ReservedId, StoreResult, VersionMap};
+use kaspa_hashes::Hash;
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
@@ -65,7 +67,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// reading registrations from `anchors`.
     pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: Capacities) -> Self {
         Self {
-            db: DbUmcTreeStore::new(db, anchors),
+            db: DbUmcTreeStore::new(db.clone(), anchors),
             caches: Mutex::new(Caches {
                 nodes: BoundedCache::new(capacities.nodes),
                 versions: BoundedCache::new(capacities.metadata),
@@ -81,10 +83,9 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         TreeBuilder::begin(self, k, open)
     }
 
-    /// Reserve the next id off the shared image, in memory only, for a working
-    /// tree that may never publish. Nothing is durable until a batch carrying
-    /// the id commits, so an id nothing publishes under is handed out again
-    /// after a restart.
+    /// Reserve the next id off the shared image, in memory only: nothing is
+    /// durable until a batch carrying the id's marker commits, and a reserved
+    /// id nothing marks is handed out again after a restart.
     pub fn reserve_id(&self) -> StoreResult<ReservedId> {
         self.db.reserve_id()
     }
@@ -100,19 +101,21 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     }
 
     /// Delete the records and the metadata of the pruned registrations' states
-    /// into `batch`. Records are deleted outright, not reference-counted: prune
+    /// into `writer`. Records are deleted outright, not reference-counted: prune
     /// only states no surviving state extends. Nothing becomes visible until
     /// the caller's batch commits; call [`Self::forget_versions`] afterwards.
-    pub fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<()> {
+    pub fn prune_versions_into(&self, writer: &mut impl DbWriter, pruned: &[PrunedRegistration]) -> StoreResult<()> {
         for registration in pruned {
-            self.db.prune_version_into(batch, registration.key.k, registration.version)?;
+            self.db.prune_version_into(writer, registration.key.k, registration.version)?;
         }
         Ok(())
     }
 
-    /// Drop the given versions from both caches and clear the version map's entry
-    /// cache. Only valid after the batch that removed them committed: called earlier,
-    /// a read could refill a cache with rows the database still serves.
+    /// Drop the given versions from both caches. Only valid after the batch
+    /// that removed them committed: called earlier, a read could refill a
+    /// cache with rows the database still serves. The version map's entry
+    /// cache is settled through the prune receipt instead, alongside the
+    /// registration cache it shares.
     pub fn forget_versions(&self, versions: impl IntoIterator<Item = u64>) {
         let dead: HashSet<u64> = versions.into_iter().collect();
         if dead.is_empty() {
@@ -121,10 +124,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         let mut caches = self.caches.lock();
         caches.nodes.remove_versions(|key| dead.contains(&key.version()));
         caches.versions.remove_versions(|key| dead.contains(&key.version()));
-        // The map cache is cleared wholesale rather than per key: it is bounded,
-        // over-invalidation is safe, and per-key removal would need to
-        // reconstruct key objects the prune scan already discarded.
-        self.db.anchors.clear_entry_cache();
     }
 }
 
@@ -182,7 +181,7 @@ mod tests {
 
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{CachePolicy, ConnBuilder, StoreError, VersionNamespaces};
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, ReservedId, StoreError, VersionNamespaces};
 
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
@@ -845,7 +844,7 @@ mod tests {
 
         let pruned = [PrunedRegistration { key: anchor_key(AnchorInput { root: 1, pov: 1, k: 0 }), version: v0 }];
         let mut batch = WriteBatch::default();
-        stores.prune_versions_into(&mut batch, &pruned).unwrap();
+        stores.prune_versions_into(&mut BatchDbWriter::new(&mut batch), &pruned).unwrap();
         db.write(batch).unwrap();
         assert!(
             stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().is_some(),
@@ -860,6 +859,13 @@ mod tests {
         );
         assert!(stores.get_node(0, NodeRef { version: v1, h: 0, j: 1 }).unwrap().is_some(), "the survivor answers");
         assert!(stores.metadata(0, v1).unwrap().is_some(), "the survivor's metadata answers");
+    }
+
+    /// `prefix` followed by `suffix`.
+    fn prefixed(prefix: u8, suffix: &[u8]) -> Vec<u8> {
+        let mut key = vec![prefix];
+        key.extend_from_slice(suffix);
+        key
     }
 
     /// Number of raw database keys starting with `prefix`.
@@ -906,7 +912,7 @@ mod tests {
             let version = coloring.allocate_version().unwrap();
             let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, k));
             coloring.insert(key.clone(), data, version).unwrap();
-            let mut b = tree.begin(k, OpenTree { extends, publishes_at: version });
+            let mut b = tree.begin(k, OpenTree { extends, publishes_at: version.get() });
             for value in first..=last {
                 b.append_leaf(value);
             }
@@ -943,10 +949,11 @@ mod tests {
 
         // One batch, one commit, then the caches are forgotten.
         let mut batch = WriteBatch::default();
-        let registrations = coloring.delete_rooted_range(&mut batch, Hash::from_u64_word(0xAAAA)).unwrap();
-        tree.prune_versions_into(&mut batch, &registrations).unwrap();
+        let (registrations, staged) =
+            coloring.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), Hash::from_u64_word(0xAAAA)).unwrap();
+        tree.prune_versions_into(&mut BatchDbWriter::new(&mut batch), &registrations).unwrap();
         db.write(batch).unwrap();
-        coloring.forget_rooted(&registrations);
+        coloring.forget_rooted(&registrations, &staged);
         tree.forget_versions(registrations.iter().map(|registration| registration.version));
 
         let dead: HashSet<u64> = [s1, s2, s3].into();
