@@ -27,6 +27,7 @@ mod keys;
 #[cfg(test)]
 mod mem;
 mod records;
+mod segment_tree;
 mod speculative;
 mod stores;
 
@@ -39,6 +40,7 @@ pub use mem::MemoryUmcTreeStore;
 #[cfg(test)]
 pub use records::collect_scores;
 pub use records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
+pub use segment_tree::SegmentTree;
 pub use speculative::{SpeculativeEntry, SpeculativeKey};
 pub use stores::{Capacities, UmcTreeStores};
 
@@ -56,7 +58,7 @@ pub(crate) mod test_support {
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
 
-    use super::{Capacities, OpenTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
+    use super::{Capacities, OpenTree, SegmentTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
     use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, DbConflictZoneColoringStore};
     use crate::processes::dagknight::umc_voting::SignedWork;
 

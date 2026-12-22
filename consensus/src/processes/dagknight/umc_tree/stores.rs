@@ -236,6 +236,7 @@ mod tests {
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
     use super::super::records::NodeCoord;
+    use super::super::SegmentTree;
     use super::super::test_support::{AnchorInput, anchor_key, register};
     use kaspa_database::prelude::DbKey;
     use kaspa_database::registry::DatabaseStorePrefixes;

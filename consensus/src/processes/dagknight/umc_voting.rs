@@ -469,6 +469,7 @@ mod tree_voter_tests {
         AncestryProbe, Arrival, Capacities, MemoryUmcTreeStore, OpenTree, SpeculativeKey, UmcTreeStore, UmcTreeStoreReader,
         UmcTreeStores, test_support::test_facade,
     };
+    use crate::processes::dagknight::umc_tree::SegmentTree;
     use crate::processes::dagknight::umc_tree_voter::{TreeUmcVoter, umc_deficit_work};
     use crate::processes::difficulty::calc_work;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};

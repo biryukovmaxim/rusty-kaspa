@@ -14,6 +14,7 @@ use super::api::{PublishedVersion, UmcTreeStore};
 #[cfg(test)]
 use super::records::{LeafScore, collect_scores};
 use super::records::{NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata, bounds, child_of, min_opt};
+use super::segment_tree::SegmentTree;
 
 /// What a new builder extends and the id it publishes at: `extends` names the
 /// published state to continue (`None` starts from scratch) and `publishes_at`
@@ -109,11 +110,25 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         }
     }
 
-    /// Number of leaves appended so far, inherited ones included.
-    /// Test scaffolding: production reads the blue count from a published state's metadata.
-    #[cfg(test)]
-    pub fn blue_count(&self) -> u64 {
-        self.blue_count
+    /// Freeze the buffered records into the version to publish and close the
+    /// builder. The caller publishes the result at the id passed at `begin`.
+    pub fn finish(mut self) -> PublishedVersion<T, S> {
+        let metadata = VersionMetadata {
+            anchor_version: self.anchor_version,
+            root_version: self.root.map(|r| r.version),
+            root_height: self.root_height,
+            blue_count: self.blue_count,
+        };
+        PublishedVersion { version: self.version, metadata, records: std::mem::take(&mut self.buffer) }
+    }
+
+    /// Publish the buffered records, close the builder, and return the version id,
+    /// the one passed at `begin`. Fails with `KeyAlreadyExists` when that id
+    /// already names a published state of this `k`; no new state is exposed
+    /// either way.
+    pub fn publish(self) -> StoreResult<u64> {
+        let k = self.k;
+        self.store.publish(k, self.finish())
     }
 
     /// Version id under which this builder's records will be published.
@@ -123,25 +138,58 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         self.version
     }
 
-    /// Root minimum of the working tree; `None` when it has no leaves.
-    pub fn minimum_score(&self) -> Option<S> {
+    /// Record at `r`, owned: buffered ones clone out, published ones come from
+    /// the store. Panics on a missing record (an internal invariant).
+    fn load(&self, r: NodeRef) -> NodeRecord<T, S> {
+        if r.version == self.version {
+            self.buffer.get(&NodeCoord { h: r.h, j: r.j }).expect("buffered record").clone()
+        } else {
+            self.store.get_node(self.k, r).expect("published record read failed").expect("published record")
+        }
+    }
+
+    /// Copy-on-write edit: clone the record into the working buffer, apply `f`, return the fresh ref.
+    fn edit(&mut self, r: NodeRef, f: impl FnOnce(&mut NodeRecord<T, S>)) -> NodeRef {
+        let mut record = self.load(r);
+        f(&mut record);
+        self.buffer.insert(NodeCoord { h: r.h, j: r.j }, record);
+        NodeRef { version: self.version, h: r.h, j: r.j }
+    }
+
+    /// Buffer a fresh record at a coordinate absent from the working tree.
+    fn create(&mut self, h: u16, j: u64, record: NodeRecord<T, S>) -> NodeRef {
+        debug_assert!(!self.buffer.contains_key(&NodeCoord { h, j }), "coordinate already created");
+        let r = NodeRef { version: self.version, h, j };
+        self.buffer.insert(NodeCoord { h, j }, record);
+        r
+    }
+}
+
+impl<T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> SegmentTree<T, S> for TreeBuilder<'_, T, S, St> {
+    fn append_leaf(&mut self, value: T) {
+        let i = self.blue_count;
+        if i == 0 {
+            self.root = Some(self.create(0, 0, NodeRecord::Leaf { minimum: S::zero(), value }));
+            self.root_height = 0;
+        } else {
+            if i == 1u64 << self.root_height {
+                self.grow_root();
+            }
+            let root = self.root.expect("grown tree has a root");
+            self.root = Some(self.insert_leaf(Some(root), self.root_height, 0, i, &value));
+        }
+        self.blue_count += 1;
+    }
+
+    fn minimum_score(&self) -> Option<S> {
         self.minimum_of(self.root)
     }
 
-    /// Materialize all leaf scores without editing records; costs O(n).
-    /// Test scaffolding: production reads leaf scores of a published state through the store.
-    #[cfg(test)]
-    pub fn scores(&self) -> Vec<LeafScore<T, S>> {
-        collect_scores(self.root, |r| Ok(self.load(r))).expect("loads inside one builder are infallible")
-    }
-
-    /// Add `delta` to every leaf score in `[a, b)`, lazily where whole subtrees are covered.
-    pub fn range_add(&mut self, a: u64, b: u64, delta: S) {
+    fn range_add(&mut self, a: u64, b: u64, delta: S) {
         self.root = self.range_add_ref(self.root, a, b, delta);
     }
 
-    /// Add `delta` at each leaf index in `holes` (sorted, duplicate-free) via one shared traversal.
-    pub fn correct_holes(&mut self, holes: &[u64], delta: S) {
+    fn correct_holes(&mut self, holes: &[u64], delta: S) {
         if holes.is_empty() || delta.is_zero() {
             return;
         }
@@ -150,9 +198,24 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         debug_assert_eq!(cursor, holes.len());
     }
 
-    /// Visit `(leaf index, value)` pairs in `[a, b)` left to right, read-only.
-    pub fn scan_leaves(&self, a: u64, b: u64, f: &mut impl FnMut(u64, &T)) {
+    fn scan_leaves(&self, a: u64, b: u64, f: &mut impl FnMut(u64, &T)) {
         self.scan_ref(self.root, a, b, f);
+    }
+}
+
+impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T, S, St> {
+    /// Number of leaves appended so far, inherited ones included.
+    /// Test scaffolding: production reads the blue count from a published state's metadata.
+    #[cfg(test)]
+    pub fn blue_count(&self) -> u64 {
+        self.blue_count
+    }
+
+    /// Materialize all leaf scores without editing records; costs O(n).
+    /// Test scaffolding: production reads leaf scores of a published state through the store.
+    #[cfg(test)]
+    pub fn scores(&self) -> Vec<LeafScore<T, S>> {
+        collect_scores(self.root, |r| Ok(self.load(r))).expect("loads inside one builder are infallible")
     }
 
     /// Index of the latest leaf that is a DAG ancestor of `x`, or `None` when no leaf qualifies. Read-only.
@@ -166,22 +229,6 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         // The K-cluster bound puts any ancestor the descent stepped over within the next `2k` leaves past `hi`.
         let end = hi.saturating_add(2 * u64::from(self.k)).min(self.blue_count);
         self.last_ancestor_in(hi, end, x, is_ancestor).or(lo)
-    }
-
-    /// Append `value` as a new leaf at index `blue_count`, starting at score zero.
-    pub fn append_leaf(&mut self, value: T) {
-        let i = self.blue_count;
-        if i == 0 {
-            self.root = Some(self.create(0, 0, NodeRecord::Leaf { minimum: S::zero(), value }));
-            self.root_height = 0;
-        } else {
-            if i == 1u64 << self.root_height {
-                self.grow_root();
-            }
-            let root = self.root.expect("grown tree has a root");
-            self.root = Some(self.insert_leaf(Some(root), self.root_height, 0, i, &value));
-        }
-        self.blue_count += 1;
     }
 
     /// Apply one supplied arrival: a blue arrival adds its work to every existing
@@ -237,37 +284,6 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
     /// The UMC test at `deficit` over an already-read root minimum.
     fn meets_deficit(minimum: Option<S>, deficit: S) -> bool {
         minimum.is_none_or(|m| m >= -deficit)
-    }
-
-    /// Freeze the buffered records into the version to publish and close the
-    /// builder. The caller publishes the result at the id passed at `begin`.
-    pub fn finish(mut self) -> PublishedVersion<T, S> {
-        let metadata = VersionMetadata {
-            anchor_version: self.anchor_version,
-            root_version: self.root.map(|r| r.version),
-            root_height: self.root_height,
-            blue_count: self.blue_count,
-        };
-        PublishedVersion { version: self.version, metadata, records: std::mem::take(&mut self.buffer) }
-    }
-
-    /// Publish the buffered records, close the builder, and return the version id,
-    /// the one passed at `begin`. Fails with `KeyAlreadyExists` when that id
-    /// already names a published state of this `k`; no new state is exposed
-    /// either way.
-    pub fn publish(self) -> StoreResult<u64> {
-        let k = self.k;
-        self.store.publish(k, self.finish())
-    }
-
-    /// Record at `r`, owned: buffered ones clone out, published ones come from
-    /// the store. Panics on a missing record (an internal invariant).
-    fn load(&self, r: NodeRef) -> NodeRecord<T, S> {
-        if r.version == self.version {
-            self.buffer.get(&NodeCoord { h: r.h, j: r.j }).expect("buffered record").clone()
-        } else {
-            self.store.get_node(self.k, r).expect("published record read failed").expect("published record")
-        }
     }
 
     /// Adjacent bounds around the latest ancestor leaf: `lo` is the largest known ancestor index, `None` until one is found; `hi` is the smallest known non-ancestor index.
@@ -349,22 +365,6 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
                 NodeRecord::Internal { minimum, .. } => minimum,
             },
         }
-    }
-
-    /// Copy-on-write edit: clone the record into the working buffer, apply `f`, return the fresh ref.
-    fn edit(&mut self, r: NodeRef, f: impl FnOnce(&mut NodeRecord<T, S>)) -> NodeRef {
-        let mut record = self.load(r);
-        f(&mut record);
-        self.buffer.insert(NodeCoord { h: r.h, j: r.j }, record);
-        NodeRef { version: self.version, h: r.h, j: r.j }
-    }
-
-    /// Buffer a fresh record at a coordinate absent from the working tree.
-    fn create(&mut self, h: u16, j: u64, record: NodeRecord<T, S>) -> NodeRef {
-        debug_assert!(!self.buffer.contains_key(&NodeCoord { h, j }), "coordinate already created");
-        let r = NodeRef { version: self.version, h, j };
-        self.buffer.insert(NodeCoord { h, j }, record);
-        r
     }
 
     /// Add `delta` to the subtree at `r` if present; a zero delta is a no-op.

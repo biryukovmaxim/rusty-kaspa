@@ -113,6 +113,7 @@ mod tests {
     use super::*;
     use kaspa_database::prelude::StoreError;
 
+    use super::super::SegmentTree;
     use super::super::test_support::{AnchorInput, anchor_key, register};
 
     /// The memory store keeps the first registration of a key: registering it

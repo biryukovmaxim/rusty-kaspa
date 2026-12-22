@@ -174,6 +174,7 @@ mod tests {
 
     use super::super::builder::{OpenTree, TreeBuilder};
     use super::super::records::{LeafScore, NodeCoord};
+    use super::super::SegmentTree;
     use super::super::test_support::{AnchorInput, anchor_key};
 
     type Store = DbUmcTreeStore<u64, i64>;
