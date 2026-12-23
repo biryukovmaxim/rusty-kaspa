@@ -10,7 +10,7 @@ use kaspa_database::registry::DatabaseStorePrefixes;
 use parking_lot::Mutex;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-use super::cache::BoundedCache;
+use super::version_cache::BoundedCache;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
 use super::tree::{TreeVersionIds, UmcTree};

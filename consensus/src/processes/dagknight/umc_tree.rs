@@ -21,7 +21,7 @@
 
 mod api;
 mod apply_events;
-mod cache;
+mod version_cache;
 mod db_store;
 mod keys;
 #[cfg(test)]
