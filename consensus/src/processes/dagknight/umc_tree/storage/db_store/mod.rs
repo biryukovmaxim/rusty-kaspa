@@ -78,17 +78,17 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
     /// Add the tree version's node records and metadata to `batch`. The
     /// caller commits the batch. A duplicate version ID in this partition
     /// returns `KeyAlreadyExists` without adding writes.
-    pub(crate) fn stage_version_write(&self, batch: &mut WriteBatch, k: KType, version: &PublishedVersion<T, S>) -> StoreResult<()> {
-        if self.metadata(k, version.version)?.is_some() {
-            return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", version.version)));
+    pub(crate) fn stage_version_write(&self, batch: &mut WriteBatch, k: KType, published: &PublishedVersion<T, S>) -> StoreResult<()> {
+        if self.metadata(k, published.version)?.is_some() {
+            return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", published.version)));
         }
         let mut writer = BatchDbWriter::new(batch);
-        for (coord, record) in version.records.iter() {
-            let key = NodeKey::new(self.node_prefix, version.version, k, coord.h, coord.j);
+        for (coordinate, record) in published.records.iter() {
+            let key = NodeKey::new(self.node_prefix, published.version, k, coordinate.h, coordinate.j);
             writer.put(key, encode_node(record).as_bytes()).map_err(StoreError::DbError)?;
         }
-        let vkey = VersionKey::new(self.version_prefix, version.version, k);
-        writer.put(vkey, encode_metadata(&version.metadata).as_bytes()).map_err(StoreError::DbError)?;
+        let vkey = VersionKey::new(self.version_prefix, published.version, k);
+        writer.put(vkey, encode_metadata(&published.metadata).as_bytes()).map_err(StoreError::DbError)?;
         Ok(())
     }
 
@@ -154,11 +154,11 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
         Ok(version)
     }
 
-    fn commit_version(&self, k: KType, version: PublishedVersion<T, S>) -> StoreResult<u64> {
+    fn commit_version(&self, k: KType, published: PublishedVersion<T, S>) -> StoreResult<u64> {
         let mut batch = WriteBatch::default();
-        self.stage_version_write(&mut batch, k, &version)?;
+        self.stage_version_write(&mut batch, k, &published)?;
         self.db.write(batch)?;
-        Ok(version.version)
+        Ok(published.version)
     }
 }
 

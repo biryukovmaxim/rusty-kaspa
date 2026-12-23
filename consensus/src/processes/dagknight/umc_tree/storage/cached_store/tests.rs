@@ -81,7 +81,7 @@ fn cached_reads_match_an_exact_store() {
         assert_eq!(anchor_f, anchor_m, "both stores publish at the same id");
         versions.push(anchor_f.unwrap());
     }
-    for coord in [
+    for coordinate in [
         NodeCoordinate { h: 0, j: 0 },
         NodeCoordinate { h: 0, j: 1 },
         NodeCoordinate { h: 0, j: 2 },
@@ -92,8 +92,8 @@ fn cached_reads_match_an_exact_store() {
         NodeCoordinate { h: 2, j: 0 },
     ] {
         for &version in &versions {
-            let node = NodeRef { version, h: coord.h, j: coord.j };
-            assert_eq!(facade.get_node(2, node).unwrap(), memory.get_node(2, node).unwrap(), "version {version} at {coord:?}");
+            let node = NodeRef { version, h: coordinate.h, j: coordinate.j };
+            assert_eq!(facade.get_node(2, node).unwrap(), memory.get_node(2, node).unwrap(), "version {version} at {coordinate:?}");
         }
     }
     for &version in &versions {

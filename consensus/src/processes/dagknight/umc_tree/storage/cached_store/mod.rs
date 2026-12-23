@@ -72,10 +72,9 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
         }
     }
 
-    /// Start a working tree in partition `k` from scratch, or extending the
-    /// published state named by `versions.inherited_version`, publishing at
-    /// `versions.output_version`; panics on an unknown anchor version. The builder
-    /// captures `k` and routes every query through it.
+    /// Open a working tree in partition `k` from scratch or from
+    /// `versions.inherited_version`. New records use `versions.output_version`.
+    /// Panics if the inherited version is missing from partition `k`.
     pub fn open_tree(&self, k: KType, versions: TreeVersionIds) -> UmcTree<'_, T, S, Self> {
         UmcTree::open(self, k, versions)
     }
@@ -101,17 +100,17 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
     pub fn commit_vote(
         &self,
         k: KType,
-        version: PublishedVersion<T, S>,
+        published: PublishedVersion<T, S>,
         key: &LatestVoteKey,
         entry: &UmcVoteState<S>,
     ) -> StoreResult<u64> {
         let mut batch = WriteBatch::default();
-        self.db.stage_id_marker_write(&mut batch, version.version)?;
-        self.db.stage_version_write(&mut batch, k, &version)?;
+        self.db.stage_id_marker_write(&mut batch, published.version)?;
+        self.db.stage_version_write(&mut batch, k, &published)?;
         self.umc_votes.write_into(&mut batch, key, entry)?;
         self.db.write(batch)?;
-        self.cache_committed_version(k, &version);
-        Ok(version.version)
+        self.cache_committed_version(k, &published);
+        Ok(published.version)
     }
 
     /// Stage deletion of the zone's vote states, ID markers, and vote index.
@@ -155,12 +154,12 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
     }
 
     /// Cache the node records and metadata after their batch commits.
-    fn cache_committed_version(&self, k: KType, version: &PublishedVersion<T, S>) {
+    fn cache_committed_version(&self, k: KType, published: &PublishedVersion<T, S>) {
         let mut caches = self.caches.lock();
-        for (coordinate, record) in &version.records {
-            caches.nodes.insert(NodeKey::new(self.db.node_prefix, version.version, k, coordinate.h, coordinate.j), record.clone());
+        for (coordinate, record) in &published.records {
+            caches.nodes.insert(NodeKey::new(self.db.node_prefix, published.version, k, coordinate.h, coordinate.j), record.clone());
         }
-        caches.versions.insert(VersionKey::new(self.db.version_prefix, version.version, k), version.metadata.clone());
+        caches.versions.insert(VersionKey::new(self.db.version_prefix, published.version, k), published.metadata.clone());
     }
 }
 
@@ -197,18 +196,18 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for CachedUm
         self.db.allocate_version_id()
     }
 
-    fn commit_version(&self, k: KType, version: PublishedVersion<T, S>) -> StoreResult<u64> {
-        self.commit_version_with_batch(k, version, &mut WriteBatch::default())
+    fn commit_version(&self, k: KType, published: PublishedVersion<T, S>) -> StoreResult<u64> {
+        self.commit_version_with_batch(k, published, &mut WriteBatch::default())
     }
 
-    fn commit_version_with_batch(&self, k: KType, version: PublishedVersion<T, S>, batch: &mut WriteBatch) -> StoreResult<u64> {
+    fn commit_version_with_batch(&self, k: KType, published: PublishedVersion<T, S>, batch: &mut WriteBatch) -> StoreResult<u64> {
         // One commit for the state and whatever the caller staged with it: a
         // failed batch exposes none of it, and a read that misses the cache
         // before the cache is filled is answered by the database.
-        self.db.stage_version_write(batch, k, &version)?;
+        self.db.stage_version_write(batch, k, &published)?;
         self.db.write(std::mem::take(batch))?;
-        self.cache_committed_version(k, &version);
-        Ok(version.version)
+        self.cache_committed_version(k, &published);
+        Ok(published.version)
     }
 }
 

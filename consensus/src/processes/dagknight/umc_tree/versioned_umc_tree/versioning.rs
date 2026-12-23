@@ -20,13 +20,11 @@ pub struct TreeVersionIds {
 }
 
 impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, St> {
-    /// Open a builder over `store` in partition `k`: from scratch, or
-    /// extending the published state named by `versions.inherited_version`, publishing at
-    /// `versions.output_version`.
+    /// Open a working tree over `store` in partition `k` from scratch or from
+    /// `versions.inherited_version`. New records use `versions.output_version`.
     ///
-    /// Panics when `versions.inherited_version` names no published state of partition `k`
-    /// (the builder expects inherited version metadata to exist) or when the backing store
-    /// read fails.
+    /// Panics if the inherited version is missing from partition `k` or if
+    /// reading its metadata fails.
     pub(crate) fn open(store: &'a St, k: KType, versions: TreeVersionIds) -> Self {
         let metadata = versions.inherited_version.map(|version| {
             store.metadata(k, version).expect("inherited version metadata read failed").expect("unknown inherited version")

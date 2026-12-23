@@ -92,19 +92,19 @@ impl<T: Clone, S: Score> UmcTreeStore<T, S> for TestMemoryUmcTreeStore<T, S> {
         Ok(self.next_id())
     }
 
-    fn commit_version(&self, k: KType, version: PublishedVersion<T, S>) -> StoreResult<u64> {
-        if self.metadata(k, version.version)?.is_some() {
-            return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", version.version)));
+    fn commit_version(&self, k: KType, published: PublishedVersion<T, S>) -> StoreResult<u64> {
+        if self.metadata(k, published.version)?.is_some() {
+            return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", published.version)));
         }
         let node_prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
         let mut nodes = self.nodes.lock();
-        for (coord, record) in version.records.iter() {
-            nodes.insert(NodeKey::new(node_prefix, version.version, k, coord.h, coord.j), record.clone());
+        for (coordinate, record) in published.records.iter() {
+            nodes.insert(NodeKey::new(node_prefix, published.version, k, coordinate.h, coordinate.j), record.clone());
         }
         self.versions
             .lock()
-            .insert(VersionKey::new(DatabaseStorePrefixes::DagKnightUmcVersions.into(), version.version, k), version.metadata);
-        Ok(version.version)
+            .insert(VersionKey::new(DatabaseStorePrefixes::DagKnightUmcVersions.into(), published.version, k), published.metadata);
+        Ok(published.version)
     }
 }
 
