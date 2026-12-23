@@ -1,22 +1,8 @@
-//! The tree-based UMC vote: the virtual mergeset is applied over the published
-//! UMC tree states and the zone qualifies when the working tree's root minimum
-//! stays within the deficit. Every vote publishes its working tree as a
-//! speculative state, so the next vote for the same side extends it instead of
-//! replaying the mergeset.
+//! Tree-backed UMC voting.
 //!
-//! A run extends the side's previous run when it selects the same parent,
-//! every arrival of the previous run is among its own arrivals with the same
-//! color, and no arrival new to the run is an ancestor of one already applied.
-//! Only the arrivals new to the run are applied, in the new run's order.
-//!
-//! That equals a from-scratch replay over the same arrivals. The combined
-//! order is topological, and in a topological order the scores do not depend
-//! on the arrangement of the leaves while the blue set stays a K-cluster: the
-//! builder repairs non-ancestor leaves within the last `2k-1` leaves, and a
-//! K-cluster keeps every arrival's incomparable leaves there whatever the leaf
-//! order. The ancestry condition covers what order alone does not: a block
-//! that was gray for the previous vote (own side, so never an arrival) can
-//! turn blue later while an arrival descending from it stays in the mergeset.
+//! A vote builds its events from the virtual mergeset, resumes a saved tree
+//! version, and applies only the events that still need to be counted. The
+//! tree's minimum score determines whether the subgroup meets the deficit.
 
 use std::sync::Arc;
 
@@ -33,7 +19,8 @@ use crate::{
     processes::{
         dagknight::{
             umc_tree::{
-                AncestryProbe, Arrival, DeltaOutcome, OpenTree, SpeculativeEntry, SpeculativeKey, UmcTreeStoreReader, UmcTreeStores,
+                AncestryProbe, Arrival, CachedUmcTreeStore, LatestVoteKey, TreeVersionIds, UmcTreeStoreReader, UmcVoteState,
+                VoteOutcome,
             },
             umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         },
@@ -49,14 +36,14 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
 
 /// UMC voter over the UMC tree. Resumes the virtual selected parent's published
 /// state, applies the virtual mergeset over it, qualifies the working tree at
-/// the deficit, and publishes the working tree as the side's speculative state.
+/// the deficit, and publishes the working tree as the side's vote state.
 pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> {
     /// Headers of the zone's blocks, for their work.
     headers_store: Arc<O>,
     /// Reachability behind the ancestry probes.
     reachability_service: MTReachabilityService<R>,
     /// The UMC tree the vote reads and publishes states through.
-    store: Arc<UmcTreeStores<Hash, SignedWork>>,
+    store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
     /// Work the root minimum may fall short of.
     deficit: SignedWork,
 }
@@ -66,7 +53,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     pub fn new(
         headers_store: Arc<O>,
         reachability_service: MTReachabilityService<R>,
-        store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
         deficit: SignedWork,
     ) -> Self {
         Self { headers_store, reachability_service, store, deficit }
@@ -74,7 +61,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 }
 
 /// What a vote's run builds on, and the arrivals it still has to apply.
-struct SpeculativeResume {
+struct VoteResume {
     /// Published state the run extends: the side's previous run, or the
     /// selected parent's committed state when there is nothing to extend.
     extends: u64,
@@ -113,9 +100,9 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events
     }
 
-    /// Resolve the vote over `events`: build on what [`Self::speculative_resume`]
+    /// Resolve the vote over `events`: build on what [`Self::plan_vote_resume`]
     /// picks, apply the arrivals still missing and publish the result as the
-    /// side's speculative state whatever the deficit says. A pure repeat of the
+    /// side's vote state whatever the deficit says. A pure repeat of the
     /// previous vote is answered from the published state. Returns the
     /// qualification and the root minimum it rests on.
     fn decide(
@@ -129,44 +116,57 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let sp = ctx.virtual_cd.selected_parent;
         let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, sp, k, false);
         let committed = tree
-            .resolve_anchor(&committed_key)
-            .expect("anchor resolution failed")
+            .registered_version_id(&committed_key)
+            .expect("registered version lookup failed")
             .expect("the virtual selected parent is a colored chain block, so it is registered");
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
-        let side = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
-        let resume = self.speculative_resume(tree, &side, sp, events, committed);
+        let vote_key = LatestVoteKey::new(ctx.conflict_genesis, k, nca);
+        let resume = self.plan_vote_resume(tree, &vote_key, sp, events, committed);
 
         if resume.run.is_empty() {
             // A pure repeat of the previous vote: the published state answers.
-            let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("speculative qualification read failed");
-            let minimum = tree.minimum_score(k, resume.extends).expect("speculative minimum read failed");
+            let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("saved vote qualification read failed");
+            let minimum = tree.minimum_score(k, resume.extends).expect("saved vote minimum read failed");
             (accepted, minimum)
         } else {
             // A fresh run, or a suffix on top of the previous one: publish at a
             // fresh unanchored id so the next vote for the side can extend it.
-            let publishes_at = tree.reserve_id().expect("id reservation failed");
-            let mut builder = tree.begin(k, OpenTree { extends: Some(resume.extends), publishes_at });
-            let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit, is_ancestor);
-            let entry = SpeculativeEntry { id: publishes_at, sp, events: events.to_vec() };
-            tree.publish_speculative(k, builder.finish(), &side, &entry).expect("speculative publish failed");
+            let output_version = tree.reserve_id().expect("id reservation failed");
+            let mut umc_tree = tree.open_tree(k, TreeVersionIds { inherited_version: Some(resume.extends), output_version });
+            let VoteOutcome { accepted, minimum } = umc_tree.apply_events(resume.run.iter().copied(), self.deficit, is_ancestor);
+            let entry = UmcVoteState { id: output_version, sp, events: events.to_vec() };
+            tree.commit_vote(k, umc_tree.into_published_version(), &vote_key, &entry).expect("vote commit failed");
             (accepted, minimum)
         }
     }
 
-    /// What this vote's run builds on: the side's previous run when it can be
-    /// extended (the module doc states the conditions), otherwise the selected
-    /// parent's committed state with the whole run.
-    fn speculative_resume(
+    /// Resume from the last saved vote when its events can be reused.
+    /// Otherwise, start from the selected parent's committed tree.
+    ///
+    /// A run extends the side's previous run when it selects the same parent,
+    /// every arrival of the previous run is among its own arrivals with the same
+    /// color, and no arrival new to the run is an ancestor of one already applied.
+    /// Only the arrivals new to the run are applied, in the new run's order.
+    ///
+    /// That equals a from-scratch replay over the same arrivals. The combined
+    /// order is topological, and in a topological order the scores do not depend
+    /// on the arrangement of the leaves while the blue set stays a K-cluster: the
+    /// builder repairs non-ancestor leaves within the last `2k-1` leaves, and a
+    /// K-cluster keeps every arrival's incomparable leaves there whatever the leaf
+    /// order. The ancestry condition covers what order alone does not: a block
+    /// that was gray for the previous vote (own side, so never an arrival) can
+    /// turn blue later while an arrival descending from it stays in the mergeset.
+    fn plan_vote_resume(
         &self,
-        tree: &UmcTreeStores<Hash, SignedWork>,
-        side: &SpeculativeKey,
+        tree: &CachedUmcTreeStore<Hash, SignedWork>,
+        vote_key: &LatestVoteKey,
         sp: Hash,
         events: &[Arrival<Hash, SignedWork>],
         committed: u64,
-    ) -> SpeculativeResume {
-        let previous = tree.speculative_entry(side).expect("speculative entry read failed");
+    ) -> VoteResume {
+        let previous = tree.latest_vote(vote_key).expect("saved vote read failed");
         let Some(entry) = previous else {
-            return SpeculativeResume { extends: committed, run: events.to_vec() };
+            return VoteResume { extends: committed, run: events.to_vec() };
         };
         // An arrival counts as applied only with the color the previous run gave
         // its block: a new block can turn a mergeset block red.
@@ -181,8 +181,12 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             .iter()
             .all(|fresh| entry.events.iter().all(|old| !self.reachability_service.is_dag_ancestor_of(fresh.block, old.block)));
         if entry.sp != sp || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) || !keeps_order {
-            return SpeculativeResume { extends: committed, run: events.to_vec() };
+            return VoteResume { extends: committed, run: events.to_vec() };
         }
-        SpeculativeResume { extends: entry.id, run }
+        VoteResume { extends: entry.id, run }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::arc_with_non_send_sync)]
+mod tests;

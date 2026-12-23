@@ -375,7 +375,7 @@ impl ConflictZoneColoringStore for DbConflictZoneColoringStore {
             return Err(StoreError::KeyAlreadyExists(key.to_string()));
         }
         self.access.write(BatchDbWriter::new(batch), key.clone(), data)?;
-        self.versions.register_into(&mut BatchDbWriter::new(batch), &key, version)
+        self.versions.stage_registration(&mut BatchDbWriter::new(batch), &key, version)
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
@@ -420,7 +420,7 @@ impl ConflictZoneColoringStore for DbConflictZoneColoringStore {
         batch.delete_range(start_conflict_genesis_bytes, end_conflict_genesis_bytes);
         // The registrations under the same root join the batch: their entries
         // and id markers leave with the coloring entries they belong to.
-        let pruned_raw = self.versions.prune_prefix_into(&mut BatchDbWriter::new(batch), hash.as_ref())?;
+        let pruned_raw = self.versions.stage_prefix_prune(&mut BatchDbWriter::new(batch), hash.as_ref())?;
         pruned_raw
             .into_iter()
             .map(|(raw_key, version)| {

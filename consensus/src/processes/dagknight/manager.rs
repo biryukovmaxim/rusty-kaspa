@@ -31,7 +31,7 @@ use crate::{
     processes::{
         dagknight::{
             topology_iterator::TopologyIterator,
-            umc_tree::{AncestryProbe, Arrival, OpenTree, PublishedVersion, TreeBuilder, UmcTreeStore},
+            umc_tree::{AncestryProbe, Arrival, PublishedVersion, TreeVersionIds, UmcTree, UmcTreeStore},
             umc_voting::{ColoringReader, SignedWork, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
@@ -199,7 +199,7 @@ impl<
                 let state = self.state_of(pov_hash, &coloring, version, tree.as_ref());
                 let mut batch = WriteBatch::default();
                 self.coloring_store.insert_into(&mut batch, key, coloring, version)?;
-                tree.publish_joined(self.k, state, &mut batch)?;
+                tree.commit_version_with_batch(self.k, state, &mut batch)?;
                 Ok(())
             }
             None => self.coloring_store.insert(key, coloring, version),
@@ -221,11 +221,11 @@ impl<
         version: u64,
         tree: &dyn UmcTreeStore<Hash, SignedWork>,
     ) -> PublishedVersion<Hash, SignedWork> {
-        let extends = tree.resolve_anchor(&self.get_key(coloring.selected_parent)).expect("anchor resolution failed");
+        let extends = tree.registered_version_id(&self.get_key(coloring.selected_parent)).expect("registered version lookup failed");
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
-        let mut builder = TreeBuilder::begin(tree, self.k, OpenTree { extends, publishes_at: version });
-        builder.apply_delta(self.state_arrivals(pov_hash, coloring), SignedWork::zero(), &is_ancestor);
-        builder.finish()
+        let mut umc_tree = UmcTree::open(tree, self.k, TreeVersionIds { inherited_version: extends, output_version: version });
+        umc_tree.apply_events(self.state_arrivals(pov_hash, coloring), SignedWork::zero(), &is_ancestor);
+        umc_tree.into_published_version()
     }
 
     /// The arrivals that turn the selected parent's state into `pov_hash`'s:
@@ -656,8 +656,8 @@ mod tests {
     };
     use crate::processes::dagknight::stores::DagKnightStores;
     use crate::processes::dagknight::umc_tree::{
-        Capacities, LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores,
-        VersionMetadata,
+        CachedUmcTreeStore, LeafScore, NodeRecord, NodeRef, TestMemoryUmcTreeStore, TreeCacheCapacities, UmcTreeStore,
+        UmcTreeStoreReader, VersionMetadata,
     };
     use crate::processes::dagknight::umc_voting::SignedWork;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
@@ -1328,7 +1328,7 @@ mod tests {
     /// A committed manager's tree store over nothing in particular, for tests
     /// that color blocks but never look at a UMC state.
     fn bare_tree() -> Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync> {
-        Arc::new(MemoryUmcTreeStore::<Hash, SignedWork>::new())
+        Arc::new(TestMemoryUmcTreeStore::<Hash, SignedWork>::new())
     }
 
     /// The shared-id-image store rig for the state-building tests: one
@@ -1339,7 +1339,7 @@ mod tests {
         /// Shared database handle, for checks that read around the stores' caches.
         db: Arc<DB>,
         coloring_store: Arc<DbConflictZoneColoringStore>,
-        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        tree_store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
         /// Keeps the database alive; declared last so it drops after the stores
         /// that hold database references.
         _lt: DbLifetime,
@@ -1354,7 +1354,7 @@ mod tests {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
         let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        let tree_store = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
+        let tree_store = Arc::new(CachedUmcTreeStore::new(db.clone(), versions, TreeCacheCapacities::PRODUCTION));
         ZoneStores { db, coloring_store, tree_store, _lt }
     }
 
@@ -1517,7 +1517,7 @@ mod tests {
     fn assert_states_match_oracle(
         manager: &ZoneManager,
         reachability: &MTReachabilityService<MemoryReachabilityStore>,
-        tree: &UmcTreeStores<Hash, SignedWork>,
+        tree: &CachedUmcTreeStore<Hash, SignedWork>,
         root: Hash,
         k: KType,
         blocks: &[Hash],
@@ -1525,7 +1525,8 @@ mod tests {
     ) {
         for &block in blocks {
             let key = ConflictZoneColoringKey::new(root, block, k, false);
-            let version = tree.resolve_anchor(&key).unwrap().unwrap_or_else(|| panic!("block {block:?}'s coloring registered no id"));
+            let version =
+                tree.registered_version_id(&key).unwrap().unwrap_or_else(|| panic!("block {block:?}'s coloring registered no id"));
             assert!(tree.metadata(k, version).unwrap().is_some(), "block {block:?} published its state");
             let expected = oracle_state(manager, reachability, root, block, unit_work);
             assert_eq!(tree.scores(k, version).unwrap(), expected, "state of block {block:?} at k {k}");
@@ -1658,7 +1659,7 @@ mod tests {
         // The own-side red is nowhere in the merged state: not leafed, and
         // its work absent from every score.
         let key = ConflictZoneColoringKey::new(zone.g, zone.c3, 0, false);
-        let version = tree.resolve_anchor(&key).unwrap().unwrap();
+        let version = tree.registered_version_id(&key).unwrap().unwrap();
         let leaves: Vec<Hash> = tree.scores(0, version).unwrap().into_iter().map(|leaf| leaf.value).collect();
         assert_eq!(leaves, vec![zone.g, zone.a, zone.c1, zone.c3], "state(c3)'s leaves are its blue set");
         assert!(!leaves.contains(&zone.e2), "the own-side red is not leafed");
@@ -1668,7 +1669,7 @@ mod tests {
     struct RefusingTree;
 
     impl UmcTreeStoreReader<Hash, SignedWork> for RefusingTree {
-        fn resolve_anchor(&self, _anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
+        fn registered_version_id(&self, _key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
             Ok(None)
         }
 
@@ -1686,18 +1687,18 @@ mod tests {
             unimplemented!()
         }
 
-        fn allocate(&self) -> StoreResult<u64> {
+        fn allocate_version_id(&self) -> StoreResult<u64> {
             unimplemented!()
         }
 
-        fn publish(&self, _k: KType, _publish: PublishedVersion<Hash, SignedWork>) -> StoreResult<u64> {
+        fn commit_version(&self, _k: KType, _version: PublishedVersion<Hash, SignedWork>) -> StoreResult<u64> {
             unimplemented!()
         }
 
-        fn publish_joined(
+        fn commit_version_with_batch(
             &self,
             _k: KType,
-            _publish: PublishedVersion<Hash, SignedWork>,
+            _version: PublishedVersion<Hash, SignedWork>,
             _batch: &mut WriteBatch,
         ) -> StoreResult<u64> {
             Err(StoreError::KeyAlreadyExists("refused".to_string()))
@@ -1750,7 +1751,7 @@ mod tests {
         let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service);
         manager.insert(zone.g, root_coloring).unwrap();
         assert!(manager.has(zone.g));
-        let id = stores.tree_store.resolve_anchor(&key).unwrap().expect("the registration committed with the coloring");
+        let id = stores.tree_store.registered_version_id(&key).unwrap().expect("the registration committed with the coloring");
         assert!(stores.tree_store.metadata(0, id).unwrap().is_some(), "the state committed with the coloring");
     }
 
@@ -1776,7 +1777,7 @@ mod tests {
         manager.init_root();
 
         let key_g = ConflictZoneColoringKey::new(g, g, 0, false);
-        let id_g = stores.tree_store.resolve_anchor(&key_g).unwrap().expect("the genesis coloring registered an id");
+        let id_g = stores.tree_store.registered_version_id(&key_g).unwrap().expect("the genesis coloring registered an id");
         {
             let tree = &stores.tree_store;
             assert_eq!(
@@ -1791,7 +1792,7 @@ mod tests {
         let probe = stores.coloring_store.allocate_version().unwrap();
         manager.init_root();
         assert_eq!(stores.coloring_store.allocate_version().unwrap(), probe + 1, "a re-visit burns no id");
-        assert_eq!(stores.tree_store.resolve_anchor(&key_g).unwrap(), Some(id_g), "the genesis registration stands");
+        assert_eq!(stores.tree_store.registered_version_id(&key_g).unwrap(), Some(id_g), "the genesis registration stands");
     }
 
     /// The zone for the deepest-chain gray bound: x colors directly above the
@@ -1893,7 +1894,7 @@ mod tests {
         let pov = zone.a1;
         let key = ConflictZoneColoringKey::new(zone.g, pov, 0, false);
         let tree = &stores.tree_store;
-        let old_id = tree.resolve_anchor(&key).unwrap().expect("the fill registered the pov's id");
+        let old_id = tree.registered_version_id(&key).unwrap().expect("the fill registered the pov's id");
         assert!(tree.metadata(0, old_id).unwrap().is_some(), "the fill published the pov's state");
 
         // The pruning processor's rooted prune: one batch, one commit, then the
@@ -1906,11 +1907,11 @@ mod tests {
         dk.forget(&pruned);
 
         assert!(!manager.has(pov), "the pruned pov is gone");
-        assert_eq!(tree.resolve_anchor(&key).unwrap(), None, "the pruned key resolves to nothing");
+        assert_eq!(tree.registered_version_id(&key).unwrap(), None, "the pruned key resolves to nothing");
 
         manager.insert(pov, Arc::new(ColoringData::new_with_selected_parent(zone.a, 0))).unwrap();
 
-        let new_id = tree.resolve_anchor(&key).unwrap().expect("the re-insert registered a fresh id");
+        let new_id = tree.registered_version_id(&key).unwrap().expect("the re-insert registered a fresh id");
         assert!(new_id > old_id, "the fresh id is strictly greater than the pruned one");
         assert!(tree.metadata(0, new_id).unwrap().is_some(), "the re-insert published the pov's state");
         assert!(tree.minimum_score(0, new_id).unwrap().is_some(), "the fresh state answers minimum_score");

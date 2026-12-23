@@ -1,8 +1,8 @@
-//! Speculative vote states: what the last vote for a conflict-zone side built,
+//! UMC vote states: what the last vote for a conflict-zone side built,
 //! so the next vote for that side extends it instead of recomputing.
 //!
 //! Each zone side has one row naming its latest run's head state, and every
-//! speculative state has one existence key under its zone root. The row is
+//! vote state has one existence key under its zone root. The row is
 //! advisory: losing it only costs a rebuild. The existence keys are not: the
 //! zone prune enumerates them, so a state that was superseded by a newer run
 //! leaves with its zone like the current one does.
@@ -17,29 +17,30 @@ use rocksdb::WriteBatch;
 use zerocopy::byteorder::big_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use super::builder::Arrival;
-use super::records::{Score, ScoreWire};
+use super::super::Arrival;
+use super::super::records::Score;
+use super::tree_encoding::ScoreWire;
+use super::vote_encoding::{decode, encode};
 
-/// Identity of one conflict-zone side: `root_hash | k (u16 BE) | nca_hash`, 66 bytes.
+/// Looks up the latest saved vote for a zone, search width `k`, and selected-parent branch.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
-pub struct SpeculativeKey {
+pub struct LatestVoteKey {
     /// Zone root hash.
     root: Hash,
     /// K-partition, big-endian.
     k: U16,
-    /// The side's next chain ancestor above the zone root.
+    /// First block after the zone root on the subgroup's selected-parent chain.
     nca: Hash,
 }
 
-impl SpeculativeKey {
-    /// Key of the side whose next chain ancestor above the zone `root` is `nca`.
+impl LatestVoteKey {
     pub fn new(root: Hash, k: KType, nca: Hash) -> Self {
         Self { root, k: U16::new(k), nca }
     }
 }
 
-impl AsRef<[u8]> for SpeculativeKey {
+impl AsRef<[u8]> for LatestVoteKey {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
     }
@@ -47,7 +48,7 @@ impl AsRef<[u8]> for SpeculativeKey {
 
 /// The state a side's last vote published, and the arrival run that built it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SpeculativeEntry<S: Score> {
+pub struct UmcVoteState<S: Score> {
     /// Head of the run: the state the last vote published.
     pub id: u64,
     /// Selected parent the run builds on; another selected parent is another run.
@@ -58,11 +59,11 @@ pub struct SpeculativeEntry<S: Score> {
     pub events: Vec<Arrival<Hash, S>>,
 }
 
-/// Existence key of one speculative state: `prefix(1) | root_hash | k (u16 BE) | version (u64 BE)`,
-/// 43 bytes. Root-major: a zone's speculative states are one prefix scan.
+/// Existence key of one vote state: `prefix(1) | root_hash | k (u16 BE) | version (u64 BE)`,
+/// 43 bytes. Root-major: a zone's vote states are one prefix scan.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(C)]
-struct SpeculativeIndexKey {
+struct VoteVersionKey {
     /// Namespace prefix byte.
     prefix: u8,
     /// Zone root hash.
@@ -73,7 +74,7 @@ struct SpeculativeIndexKey {
     version: U64,
 }
 
-impl SpeculativeIndexKey {
+impl VoteVersionKey {
     /// Exact existence key of the state `version` published into `k` of the zone `root`.
     #[inline]
     const fn new(prefix: u8, root: Hash, k: KType, version: u64) -> Self {
@@ -81,14 +82,14 @@ impl SpeculativeIndexKey {
     }
 }
 
-impl AsRef<[u8]> for SpeculativeIndexKey {
+impl AsRef<[u8]> for VoteVersionKey {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
     }
 }
 
-/// The side rows and the existence keys of speculative states.
-pub(crate) struct SpeculativeStore {
+/// The side rows and the existence keys of vote states.
+pub(crate) struct UmcVoteStore {
     /// Database holding both namespaces.
     db: Arc<DB>,
     /// Namespace prefix byte of the side rows.
@@ -97,18 +98,18 @@ pub(crate) struct SpeculativeStore {
     index_prefix: u8,
 }
 
-impl SpeculativeStore {
-    /// Store over `db` in the speculative namespaces.
+impl UmcVoteStore {
+    /// Store over `db` in the vote namespaces.
     pub(crate) fn new(db: Arc<DB>) -> Self {
         Self {
             db,
-            row_prefix: DatabaseStorePrefixes::DagKnightUmcSpeculative.into(),
-            index_prefix: DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex.into(),
+            row_prefix: DatabaseStorePrefixes::DagKnightUmcVotes.into(),
+            index_prefix: DatabaseStorePrefixes::DagKnightUmcVoteVersions.into(),
         }
     }
 
-    /// Entry of the side `key`, or `None` when the side has no speculative state.
-    pub(crate) fn get<S: Score + ScoreWire>(&self, key: &SpeculativeKey) -> StoreResult<Option<SpeculativeEntry<S>>> {
+    /// Entry of the side `key`, or `None` when the side has no vote state.
+    pub(crate) fn get<S: Score + ScoreWire>(&self, key: &LatestVoteKey) -> StoreResult<Option<UmcVoteState<S>>> {
         let Some(bytes) = self.db.get(DbKey::new(&[self.row_prefix], key.as_ref())).map_err(StoreError::DbError)? else {
             return Ok(None);
         };
@@ -121,24 +122,24 @@ impl SpeculativeStore {
     pub(crate) fn write_into<S: Score + ScoreWire>(
         &self,
         batch: &mut WriteBatch,
-        key: &SpeculativeKey,
-        entry: &SpeculativeEntry<S>,
+        key: &LatestVoteKey,
+        entry: &UmcVoteState<S>,
     ) -> StoreResult<()> {
         let mut writer = BatchDbWriter::new(batch);
         writer.put(DbKey::new(&[self.row_prefix], key.as_ref()), encode(entry)).map_err(StoreError::DbError)?;
-        let index = SpeculativeIndexKey::new(self.index_prefix, key.root, key.k.get(), entry.id);
+        let index = VoteVersionKey::new(self.index_prefix, key.root, key.k.get(), entry.id);
         writer.put(index, [].as_slice()).map_err(StoreError::DbError)
     }
 
     /// Delete every side row and every existence key of the zone rooted at
-    /// `root` into `batch`, and return the zone's speculative states as
+    /// `root` into `batch`, and return the zone's vote states as
     /// `(k, version)`. Nothing becomes durable until the batch commits.
     pub(crate) fn prune_rooted_into(&self, batch: &mut WriteBatch, root: Hash) -> StoreResult<Vec<(KType, u64)>> {
         self.delete_rooted(batch, self.row_prefix, root)?;
         let mut states = Vec::new();
         for key_bytes in self.delete_rooted(batch, self.index_prefix, root)? {
-            let key = SpeculativeIndexKey::ref_from_bytes(&key_bytes)
-                .map_err(|e| StoreError::DataInconsistency(format!("speculative state index key: {e}")))?;
+            let key = VoteVersionKey::ref_from_bytes(&key_bytes)
+                .map_err(|e| StoreError::DataInconsistency(format!("vote state index key: {e}")))?;
             states.push((key.k.get(), key.version.get()));
         }
         Ok(states)
@@ -164,74 +165,5 @@ impl SpeculativeStore {
         }
         iter.status().map_err(StoreError::DbError)?;
         Ok(keys)
-    }
-}
-
-/// Wire: `id (u64 BE) | sp (32) | events_len (u32) | events (block 32 | blue 1
-/// | work wire each)`.
-fn encode<S: Score + ScoreWire>(entry: &SpeculativeEntry<S>) -> Vec<u8> {
-    let work_len = std::mem::size_of::<S::Wire>();
-    let mut out = Vec::with_capacity(8 + kaspa_hashes::HASH_SIZE + 4 + (33 + work_len) * entry.events.len());
-    out.extend_from_slice(&entry.id.to_be_bytes());
-    out.extend_from_slice(entry.sp.as_slice());
-    out.extend_from_slice(&(entry.events.len() as u32).to_be_bytes());
-    for event in &entry.events {
-        out.extend_from_slice(event.block.as_slice());
-        out.push(u8::from(event.blue));
-        out.extend_from_slice(event.work.to_wire().as_bytes());
-    }
-    out
-}
-
-/// Inverse of `encode`; a malformed row is a `DataInconsistency`.
-fn decode<S: Score + ScoreWire>(bytes: &[u8]) -> StoreResult<SpeculativeEntry<S>> {
-    let bad = || StoreError::DataInconsistency("malformed speculative entry".to_string());
-    let mut cursor = Cursor { bytes, at: 0 };
-    let id = cursor.u64().ok_or_else(bad)?;
-    let sp = cursor.hash().ok_or_else(bad)?;
-    let events_len = cursor.u32().ok_or_else(bad)? as usize;
-    // The wire length is untrusted: cap the pre-allocation by what the
-    // remaining bytes can hold, so a corrupt row fails as DataInconsistency
-    // instead of aborting on a huge allocation.
-    let event_bytes = kaspa_hashes::HASH_SIZE + 1 + std::mem::size_of::<S::Wire>();
-    let mut events = Vec::with_capacity(events_len.min(bytes.len() / event_bytes));
-    for _ in 0..events_len {
-        let block = cursor.hash().ok_or_else(bad)?;
-        let blue = cursor.take(1).ok_or_else(bad)?[0] == 1;
-        let work = S::Wire::read_from_bytes(cursor.take(std::mem::size_of::<S::Wire>()).ok_or_else(bad)?).map_err(|_| bad())?;
-        events.push(Arrival { block, blue, work: S::from_wire(&work) });
-    }
-    Ok(SpeculativeEntry { id, sp, events })
-}
-
-/// Read cursor over a wire buffer.
-struct Cursor<'a> {
-    /// Remaining wire.
-    bytes: &'a [u8],
-    /// Read offset.
-    at: usize,
-}
-
-impl Cursor<'_> {
-    /// Next `n` bytes, advancing the cursor.
-    fn take(&mut self, n: usize) -> Option<&'_ [u8]> {
-        let slice = self.bytes.get(self.at..self.at + n)?;
-        self.at += n;
-        Some(slice)
-    }
-
-    /// Next `u32` big-endian.
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
-    }
-
-    /// Next `u64` big-endian.
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
-    }
-
-    /// Next 32-byte hash.
-    fn hash(&mut self) -> Option<Hash> {
-        Some(Hash::from_bytes(self.take(kaspa_hashes::HASH_SIZE)?.try_into().ok()?))
     }
 }
