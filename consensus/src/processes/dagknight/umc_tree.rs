@@ -23,14 +23,12 @@
 //! [SegmentTree], or the storage contract in [UmcTreeStore]. [UmcTree]
 //! implements the working tree using the storage contract.
 
-mod api;
 mod apply_events;
 mod records;
 mod segment_tree;
 mod storage;
 mod tree;
 
-pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use apply_events::{Arrival, VoteOutcome};
 #[cfg(test)]
 pub use records::collect_scores;
@@ -39,6 +37,7 @@ pub use segment_tree::SegmentTree;
 #[cfg(test)]
 pub use storage::MemoryUmcTreeStore;
 pub use storage::{CachedUmcTreeStore, DbUmcTreeStore, LatestVoteKey, NodeKey, TreeCacheCapacities, UmcVoteState, VersionKey};
+pub use storage::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use storage::{ScoreWire, SignedWorkWire, ValueWire};
 pub use tree::{AncestryProbe, TreeVersionIds, UmcTree};
 

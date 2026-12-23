@@ -16,12 +16,12 @@ use kaspa_hashes::Hash;
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
-use super::super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
 use super::super::tree::{TreeVersionIds, UmcTree};
 use super::db_store::DbUmcTreeStore;
 use super::encoding::{ScoreWire, ValueWire};
 use super::keys::{NodeKey, VersionKey};
+use super::store_api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::umc_votes::{LatestVoteKey, UmcVoteState, UmcVoteStore};
 use super::version_cache::VersionCache;
 use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};

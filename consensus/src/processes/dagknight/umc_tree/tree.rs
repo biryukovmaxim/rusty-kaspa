@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use kaspa_consensus_core::KType;
 
-use super::api::UmcTreeStore;
+use super::UmcTreeStore;
 #[cfg(test)]
 use super::records::{LeafScore, collect_scores};
 use super::records::{

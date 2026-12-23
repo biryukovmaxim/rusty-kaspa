@@ -12,7 +12,7 @@ use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
 use super::super::MemoryUmcTreeStore;
-use super::super::api::UmcTreeStoreReader;
+use super::super::UmcTreeStoreReader;
 use super::super::test_support::{AnchorInput, anchor_key};
 use super::super::{CachedUmcTreeStore, TreeCacheCapacities};
 use crate::processes::dagknight::umc_voting::SignedWork;

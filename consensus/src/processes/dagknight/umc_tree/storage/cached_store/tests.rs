@@ -162,7 +162,7 @@ fn two_ks_one_facade() {
 
 /// An anchor of a different k is unknown in this k's partition.
 #[test]
-#[should_panic(expected = "unknown anchor version")]
+#[should_panic(expected = "unknown inherited version")]
 fn anchor_from_other_k_rejected() {
     let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     let stores = facade(db, 100, 100, 0);

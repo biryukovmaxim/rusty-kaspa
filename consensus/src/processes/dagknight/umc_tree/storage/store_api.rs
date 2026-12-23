@@ -8,8 +8,8 @@ use kaspa_database::prelude::{StoreError, StoreResult};
 use rocksdb::WriteBatch;
 
 #[cfg(test)]
-use super::records::{LeafScore, collect_scores};
-use super::records::{NodeCoordinate, NodeRecord, NodeRef, Score, VersionMetadata};
+use super::super::records::{LeafScore, collect_scores};
+use super::super::records::{NodeCoordinate, NodeRecord, NodeRef, Score, VersionMetadata};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
 /// One immutable published version: metadata plus the frozen buffer contents,
