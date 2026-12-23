@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use kaspa_consensus_core::KType;
 use kaspa_database::prelude::StoreResult;
 
+use super::super::records::{ChildSide, child_of, min_opt};
 use super::UmcTree;
 use crate::processes::dagknight::umc_tree::{
     NodeCoordinate, NodeRecord, NodeRef, PublishedVersion, Score, UmcTreeStore, VersionMetadata,
@@ -67,6 +68,37 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
         self.store.commit_version(k, self.into_published_version())
     }
 
+    pub(super) fn leaf_value(&self, node: NodeRef) -> T {
+        let NodeRecord::Leaf { value, .. } = self.load(node) else { unreachable!("leaf expected") };
+        value
+    }
+
+    /// Resolve both child references from a single parent record.
+    pub(super) fn children(parent: NodeRef, record: &NodeRecord<T, S>) -> (Option<NodeRef>, Option<NodeRef>) {
+        let NodeRecord::Internal { left_version, right_version, .. } = record else { unreachable!("internal node expected") };
+        (child_of(parent, *left_version, ChildSide::Left), child_of(parent, *right_version, ChildSide::Right))
+    }
+
+    /// Save the parent with the updated children and their minimum. Any pending
+    /// addition must already have been propagated to the children.
+    pub(super) fn replace_children(
+        &mut self,
+        h: u16,
+        j: u64,
+        left: Option<NodeRef>,
+        right: Option<NodeRef>,
+        boundary: Option<T>,
+    ) -> NodeRef {
+        let record = NodeRecord::Internal {
+            minimum: min_opt(self.minimum_of(left), self.minimum_of(right)),
+            pending_addition: S::zero(),
+            boundary,
+            left_version: left.map(|child| child.version),
+            right_version: right.map(|child| child.version),
+        };
+        self.write_node(h, j, record)
+    }
+
     /// Record at `node`, owned: buffered ones clone out, published ones come from
     /// the store. Panics on a missing record (an internal invariant).
     pub(super) fn load(&self, node: NodeRef) -> NodeRecord<T, S> {
@@ -81,13 +113,16 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     pub(super) fn edit(&mut self, node: NodeRef, f: impl FnOnce(&mut NodeRecord<T, S>)) -> NodeRef {
         let mut record = self.load(node);
         f(&mut record);
-        self.buffer.insert(NodeCoordinate { h: node.h, j: node.j }, record);
-        NodeRef { version: self.version, h: node.h, j: node.j }
+        self.write_node(node.h, node.j, record)
     }
 
     /// Buffer a fresh record at a coordinate absent from the working tree.
     pub(super) fn create(&mut self, h: u16, j: u64, record: NodeRecord<T, S>) -> NodeRef {
         debug_assert!(!self.buffer.contains_key(&NodeCoordinate { h, j }), "coordinate already created");
+        self.write_node(h, j, record)
+    }
+
+    fn write_node(&mut self, h: u16, j: u64, record: NodeRecord<T, S>) -> NodeRef {
         let node = NodeRef { version: self.version, h, j };
         self.buffer.insert(NodeCoordinate { h, j }, record);
         node
