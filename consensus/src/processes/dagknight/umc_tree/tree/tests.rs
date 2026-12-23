@@ -13,7 +13,7 @@ use rand::{Rng, SeedableRng};
 
 use super::super::api::UmcTreeStoreReader;
 use super::super::memory_store::MemoryUmcTreeStore;
-use super::super::stores::{CachedUmcTreeStore, TreeCacheCapacities};
+use super::super::cached_store::{CachedUmcTreeStore, TreeCacheCapacities};
 use super::super::test_support::{AnchorInput, anchor_key};
 use crate::processes::dagknight::umc_voting::SignedWork;
 use kaspa_database::prelude::{VersionMap, VersionNamespaces};
