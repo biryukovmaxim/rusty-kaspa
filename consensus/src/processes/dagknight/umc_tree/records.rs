@@ -147,17 +147,17 @@ pub fn collect_scores<T: Clone, S: Score>(
     /// Recursive worker carrying the accumulated pending addition `carry`.
     fn visit<T: Clone, S: Score>(
         load: &mut impl FnMut(NodeRef) -> StoreResult<NodeRecord<T, S>>,
-        r: Option<NodeRef>,
+        subtree: Option<NodeRef>,
         carry: S,
         out: &mut Vec<LeafScore<T, S>>,
     ) -> StoreResult<()> {
-        let Some(r) = r else { return Ok(()) };
-        match load(r)? {
+        let Some(node) = subtree else { return Ok(()) };
+        match load(node)? {
             NodeRecord::Leaf { minimum, value } => out.push(LeafScore { value, score: minimum + carry }),
             NodeRecord::Internal { pending_addition, left_version, right_version, .. } => {
                 let carry = carry + pending_addition;
-                visit(load, child_of(r, left_version, ChildSide::Left), carry, out)?;
-                visit(load, child_of(r, right_version, ChildSide::Right), carry, out)?;
+                visit(load, child_of(node, left_version, ChildSide::Left), carry, out)?;
+                visit(load, child_of(node, right_version, ChildSide::Right), carry, out)?;
             }
         }
         Ok(())

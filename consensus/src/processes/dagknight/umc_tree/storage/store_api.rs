@@ -44,9 +44,10 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
             return Err(StoreError::DataInconsistency(format!("unknown umc version {version} (k {k})")));
         };
         let root = metadata.root_version.map(|v| NodeRef { version: v, h: metadata.root_height, j: 0 });
-        collect_scores(root, |r| {
-            self.get_node(k, r)?
-                .ok_or_else(|| StoreError::DataInconsistency(format!("missing published record at ({}, {}, {})", r.h, r.j, r.version)))
+        collect_scores(root, |node| {
+            self.get_node(k, node)?.ok_or_else(|| {
+                StoreError::DataInconsistency(format!("missing published record at ({}, {}, {})", node.h, node.j, node.version))
+            })
         })
     }
 

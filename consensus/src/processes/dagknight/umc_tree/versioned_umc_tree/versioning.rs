@@ -51,7 +51,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     pub fn into_published_version(mut self) -> PublishedVersion<T, S> {
         let metadata = VersionMetadata {
             inherited_version: self.inherited_version,
-            root_version: self.root.map(|r| r.version),
+            root_version: self.root.map(|root| root.version),
             root_height: self.root_height,
             blue_count: self.blue_count,
         };
@@ -67,29 +67,29 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
         self.store.commit_version(k, self.into_published_version())
     }
 
-    /// Record at `r`, owned: buffered ones clone out, published ones come from
+    /// Record at `node`, owned: buffered ones clone out, published ones come from
     /// the store. Panics on a missing record (an internal invariant).
-    pub(super) fn load(&self, r: NodeRef) -> NodeRecord<T, S> {
-        if r.version == self.version {
-            self.buffer.get(&NodeCoordinate { h: r.h, j: r.j }).expect("buffered record").clone()
+    pub(super) fn load(&self, node: NodeRef) -> NodeRecord<T, S> {
+        if node.version == self.version {
+            self.buffer.get(&NodeCoordinate { h: node.h, j: node.j }).expect("buffered record").clone()
         } else {
-            self.store.get_node(self.k, r).expect("published record read failed").expect("published record")
+            self.store.get_node(self.k, node).expect("published record read failed").expect("published record")
         }
     }
 
     /// Copy-on-write edit: clone the record into the working buffer, apply `f`, return the fresh ref.
-    pub(super) fn edit(&mut self, r: NodeRef, f: impl FnOnce(&mut NodeRecord<T, S>)) -> NodeRef {
-        let mut record = self.load(r);
+    pub(super) fn edit(&mut self, node: NodeRef, f: impl FnOnce(&mut NodeRecord<T, S>)) -> NodeRef {
+        let mut record = self.load(node);
         f(&mut record);
-        self.buffer.insert(NodeCoordinate { h: r.h, j: r.j }, record);
-        NodeRef { version: self.version, h: r.h, j: r.j }
+        self.buffer.insert(NodeCoordinate { h: node.h, j: node.j }, record);
+        NodeRef { version: self.version, h: node.h, j: node.j }
     }
 
     /// Buffer a fresh record at a coordinate absent from the working tree.
     pub(super) fn create(&mut self, h: u16, j: u64, record: NodeRecord<T, S>) -> NodeRef {
         debug_assert!(!self.buffer.contains_key(&NodeCoordinate { h, j }), "coordinate already created");
-        let r = NodeRef { version: self.version, h, j };
+        let node = NodeRef { version: self.version, h, j };
         self.buffer.insert(NodeCoordinate { h, j }, record);
-        r
+        node
     }
 }

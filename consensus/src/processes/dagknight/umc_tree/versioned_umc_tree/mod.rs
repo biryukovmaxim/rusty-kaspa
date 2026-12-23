@@ -183,24 +183,22 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
         holes
     }
 
-    /// Minimum of the subtree at `r`; `None` when it has no leaves.
-    fn minimum_of(&self, r: Option<NodeRef>) -> Option<S> {
-        match r {
-            None => None,
-            Some(r) => match self.load(r) {
-                NodeRecord::Leaf { minimum, .. } => Some(minimum),
-                NodeRecord::Internal { minimum, .. } => minimum,
-            },
+    /// Return the minimum score, or `None` for an empty subtree.
+    fn minimum_of(&self, subtree: Option<NodeRef>) -> Option<S> {
+        let node = subtree?;
+        match self.load(node) {
+            NodeRecord::Leaf { minimum, .. } => Some(minimum),
+            NodeRecord::Internal { minimum, .. } => minimum,
         }
     }
 
-    /// Add `delta` to the subtree at `r` if present; a zero delta is a no-op.
-    fn add(&mut self, r: Option<NodeRef>, delta: S) -> Option<NodeRef> {
-        let r = r?;
+    /// Add `delta` to the subtree if present. A zero delta is a no-op.
+    fn add(&mut self, subtree: Option<NodeRef>, delta: S) -> Option<NodeRef> {
+        let node = subtree?;
         if delta.is_zero() {
-            return Some(r);
+            return Some(node);
         }
-        Some(self.edit(r, |n| match n {
+        Some(self.edit(node, |n| match n {
             NodeRecord::Leaf { minimum, .. } => *minimum = *minimum + delta,
             NodeRecord::Internal { minimum, pending_addition, .. } => {
                 *minimum = minimum.map(|m| m + delta);
@@ -210,23 +208,23 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     }
 
     /// Move an internal node's pending addition into its existing children; absent children stay absent.
-    fn push_delta(&mut self, r: NodeRef) -> NodeRef {
-        if r.h == 0 {
-            return r;
+    fn push_delta(&mut self, node: NodeRef) -> NodeRef {
+        if node.h == 0 {
+            return node;
         }
-        let (delta, lv, rv) = match self.load(r) {
+        let (delta, lv, rv) = match self.load(node) {
             NodeRecord::Internal { pending_addition, left_version, right_version, .. } => {
                 (pending_addition, left_version, right_version)
             }
             _ => unreachable!("internal node expected"),
         };
         if delta.is_zero() {
-            return r;
+            return node;
         }
         // Later leaves must not inherit votes from events before their insertion.
-        let left = self.add(child_of(r, lv, Left), delta).map(|c| c.version);
-        let right = self.add(child_of(r, rv, Right), delta).map(|c| c.version);
-        self.edit(r, move |n| {
+        let left = self.add(child_of(node, lv, Left), delta).map(|c| c.version);
+        let right = self.add(child_of(node, rv, Right), delta).map(|c| c.version);
+        self.edit(node, move |n| {
             let NodeRecord::Internal { pending_addition, left_version, right_version, .. } = n else {
                 unreachable!("internal node expected")
             };
@@ -237,16 +235,16 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     }
 
     /// Recompute an internal node's minimum from its children; requires a zero pending addition.
-    fn refresh_minimum(&mut self, r: NodeRef) -> NodeRef {
-        let (lv, rv) = match self.load(r) {
+    fn refresh_minimum(&mut self, node: NodeRef) -> NodeRef {
+        let (lv, rv) = match self.load(node) {
             NodeRecord::Internal { pending_addition, left_version, right_version, .. } => {
                 debug_assert!(pending_addition.is_zero());
                 (left_version, right_version)
             }
             _ => unreachable!("internal node expected"),
         };
-        let minimum = min_opt(self.minimum_of(child_of(r, lv, Left)), self.minimum_of(child_of(r, rv, Right)));
-        self.edit(r, move |n| {
+        let minimum = min_opt(self.minimum_of(child_of(node, lv, Left)), self.minimum_of(child_of(node, rv, Right)));
+        self.edit(node, move |n| {
             let NodeRecord::Internal { minimum: m, .. } = n else { unreachable!("internal node expected") };
             *m = minimum;
         })
@@ -256,10 +254,10 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     ///
     /// Returns the subtree root after the update. An old-version node that
     /// changes is copied into the output version, so the returned reference
-    /// can differ from `node`. Unchanged subtrees keep their original reference.
+    /// can differ from the original subtree root. Unchanged subtrees keep their original reference.
     /// An absent subtree returns `None`.
-    fn range_add_ref(&mut self, node: Option<NodeRef>, range: &Range<u64>, delta: S) -> Option<NodeRef> {
-        let node = node?;
+    fn range_add_ref(&mut self, subtree: Option<NodeRef>, range: &Range<u64>, delta: S) -> Option<NodeRef> {
+        let node = subtree?;
         let covered = leaf_range(node.h, node.j);
         if range.is_empty() || delta.is_zero() || ranges_are_disjoint(&covered, range) {
             return Some(node);
@@ -268,25 +266,25 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             return self.add(Some(node), delta);
         }
 
-        let node = self.push_delta(node);
-        let NodeRecord::Internal { left_version, right_version, .. } = self.load(node) else {
+        let parent = self.push_delta(node);
+        let NodeRecord::Internal { left_version, right_version, .. } = self.load(parent) else {
             unreachable!("partially covered node must be internal");
         };
         let (left_range, right_range) = split_range(&covered);
-        let mut left = child_of(node, left_version, Left);
-        let mut right = child_of(node, right_version, Right);
+        let mut left = child_of(parent, left_version, Left);
+        let mut right = child_of(parent, right_version, Right);
         if !ranges_are_disjoint(&left_range, range) {
             left = self.range_add_ref(left, range, delta);
         }
         if !ranges_are_disjoint(&right_range, range) {
             right = self.range_add_ref(right, range, delta);
         }
-        Some(self.replace_children(node, left, right))
+        Some(self.replace_children(parent, left, right))
     }
 
     /// Apply `delta` at the sorted hole indices, advancing `cursor` as each is visited.
-    fn visit_holes(&mut self, node: Option<NodeRef>, holes: &[u64], delta: S, cursor: &mut usize) -> Option<NodeRef> {
-        let node = node?;
+    fn visit_holes(&mut self, subtree: Option<NodeRef>, holes: &[u64], delta: S, cursor: &mut usize) -> Option<NodeRef> {
+        let node = subtree?;
         let Some(&hole) = holes.get(*cursor) else {
             return Some(node);
         };
@@ -300,37 +298,37 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             return self.add(Some(node), delta);
         }
 
-        let node = self.push_delta(node);
-        let NodeRecord::Internal { left_version, right_version, .. } = self.load(node) else {
+        let parent = self.push_delta(node);
+        let NodeRecord::Internal { left_version, right_version, .. } = self.load(parent) else {
             unreachable!("internal node expected");
         };
         let (left_range, right_range) = split_range(&covered);
-        let mut left = child_of(node, left_version, Left);
-        let mut right = child_of(node, right_version, Right);
+        let mut left = child_of(parent, left_version, Left);
+        let mut right = child_of(parent, right_version, Right);
         if left_range.contains(&hole) {
             left = self.visit_holes(left, holes, delta, cursor);
         }
         if holes.get(*cursor).is_some_and(|next| right_range.contains(next)) {
             right = self.visit_holes(right, holes, delta, cursor);
         }
-        Some(self.replace_children(node, left, right))
+        Some(self.replace_children(parent, left, right))
     }
 
     /// Replace both child references and refresh the parent's minimum.
     fn replace_children(&mut self, node: NodeRef, left: Option<NodeRef>, right: Option<NodeRef>) -> NodeRef {
-        let node = self.edit(node, |record| {
+        let updated_parent = self.edit(node, |record| {
             let NodeRecord::Internal { left_version, right_version, .. } = record else {
                 unreachable!("internal node expected");
             };
             *left_version = left.map(|child| child.version);
             *right_version = right.map(|child| child.version);
         });
-        self.refresh_minimum(node)
+        self.refresh_minimum(updated_parent)
     }
 
     /// Visit the leaves in `range` from left to right, leaving pending additions in place.
-    fn scan_ref(&self, node: Option<NodeRef>, range: &Range<u64>, f: &mut impl FnMut(u64, &T)) {
-        let Some(node) = node else {
+    fn scan_ref(&self, subtree: Option<NodeRef>, range: &Range<u64>, f: &mut impl FnMut(u64, &T)) {
+        let Some(node) = subtree else {
             return;
         };
         let covered = leaf_range(node.h, node.j);
@@ -351,22 +349,22 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
         }
     }
 
-    /// Value at the rightmost populated leaf of the subtree at `r`, owned.
-    fn rightmost_value(&self, mut r: NodeRef) -> T {
+    /// Value at the rightmost populated leaf of the subtree at `node`, owned.
+    fn rightmost_value(&self, mut node: NodeRef) -> T {
         loop {
-            if r.h == 0 {
-                return match self.load(r) {
+            if node.h == 0 {
+                return match self.load(node) {
                     NodeRecord::Leaf { value, .. } => value,
                     NodeRecord::Internal { .. } => unreachable!("leaf expected"),
                 };
             }
-            let next = match self.load(r) {
+            let next = match self.load(node) {
                 NodeRecord::Internal { left_version, right_version, .. } => {
-                    child_of(r, right_version, Right).or_else(|| child_of(r, left_version, Left))
+                    child_of(node, right_version, Right).or_else(|| child_of(node, left_version, Left))
                 }
                 _ => unreachable!("internal node expected"),
             };
-            r = next.expect("internal node has a child");
+            node = next.expect("internal node has a child");
         }
     }
 
@@ -395,16 +393,15 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     /// Insert leaf `i` (value `value`) under the node at `(h, j)`, creating the
     /// absent internals along the path; the boundary is set exactly when `i`
     /// lands at the left half's last position.
-    fn insert_leaf(&mut self, r: Option<NodeRef>, h: u16, j: u64, i: u64, value: &T) -> NodeRef {
+    fn insert_leaf(&mut self, existing_node: Option<NodeRef>, h: u16, j: u64, i: u64, value: &T) -> NodeRef {
         let covered = leaf_range(h, j);
         debug_assert!(covered.contains(&i));
         if h == 0 {
-            debug_assert!(r.is_none());
+            debug_assert!(existing_node.is_none());
             return self.create(0, j, NodeRecord::Leaf { minimum: S::zero(), value: value.clone() });
         }
-        let r = match r {
-            Some(r) => r,
-            None => self.create(
+        let node = existing_node.unwrap_or_else(|| {
+            self.create(
                 h,
                 j,
                 NodeRecord::Internal {
@@ -414,21 +411,23 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
                     left_version: None,
                     right_version: None,
                 },
-            ),
-        };
-        // Push into existing children BEFORE creating the missing child.
-        let r = self.push_delta(r);
+            )
+        });
+        // Propagate earlier votes before adding a child that should not inherit them.
+        let parent = self.push_delta(node);
         let (left_range, _) = split_range(&covered);
-        let (lv, rv) = match self.load(r) {
+        let (lv, rv) = match self.load(parent) {
             NodeRecord::Internal { left_version, right_version, .. } => (left_version, right_version),
             _ => unreachable!("internal node expected"),
         };
         let (side, version) = if left_range.contains(&i) { (Left, lv) } else { (Right, rv) };
-        let child = self.insert_leaf(child_of(r, version, side), h - 1, side.position(j), i, value);
+        let child = self.insert_leaf(child_of(parent, version, side), h - 1, side.position(j), i, value);
         let is_boundary = i == left_range.end - 1;
         let child_version = child.version;
-        let r = self.edit(r, move |n| {
-            let NodeRecord::Internal { boundary, left_version, right_version, .. } = n else { unreachable!("internal node expected") };
+        let updated_parent = self.edit(parent, move |record| {
+            let NodeRecord::Internal { boundary, left_version, right_version, .. } = record else {
+                unreachable!("internal node expected")
+            };
             match side {
                 Left => *left_version = Some(child_version),
                 Right => *right_version = Some(child_version),
@@ -437,7 +436,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
                 *boundary = Some(value.clone());
             }
         });
-        self.refresh_minimum(r)
+        self.refresh_minimum(updated_parent)
     }
 }
 
@@ -458,7 +457,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     /// Materialize all leaf scores without editing records; costs O(n).
     /// Test scaffolding: production reads leaf scores of a published state through the store.
     pub fn scores(&self) -> Vec<LeafScore<T, S>> {
-        collect_scores(self.root, |r| Ok(self.load(r))).expect("loads inside one builder are infallible")
+        collect_scores(self.root, |node| Ok(self.load(node))).expect("loads inside one builder are infallible")
     }
 }
 
