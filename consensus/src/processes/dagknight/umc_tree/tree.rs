@@ -96,20 +96,6 @@ impl<T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> SegmentTree<T, S> for 
 }
 
 impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, St> {
-    /// Number of leaves appended so far, inherited ones included.
-    /// Test scaffolding: production reads the blue count from a published state's metadata.
-    #[cfg(test)]
-    pub fn blue_count(&self) -> u64 {
-        self.blue_count
-    }
-
-    /// Materialize all leaf scores without editing records; costs O(n).
-    /// Test scaffolding: production reads leaf scores of a published state through the store.
-    #[cfg(test)]
-    pub fn scores(&self) -> Vec<LeafScore<T, S>> {
-        collect_scores(self.root, |r| Ok(self.load(r))).expect("loads inside one builder are infallible")
-    }
-
     /// Index of the latest leaf that is a DAG ancestor of `x`, or `None` when no leaf qualifies. Read-only.
     ///
     /// Assumes the caller's blue set is a K-cluster: the ancestors of `x` form a prefix of the leaves with at most `k` holes, each within `2k-1` of the true answer.
@@ -462,6 +448,18 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     /// Test scaffolding: callers chose the id before opening the builder.
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Number of leaves appended so far, inherited ones included.
+    /// Test scaffolding: production reads the blue count from a published state's metadata.
+    pub fn blue_count(&self) -> u64 {
+        self.blue_count
+    }
+
+    /// Materialize all leaf scores without editing records; costs O(n).
+    /// Test scaffolding: production reads leaf scores of a published state through the store.
+    pub fn scores(&self) -> Vec<LeafScore<T, S>> {
+        collect_scores(self.root, |r| Ok(self.load(r))).expect("loads inside one builder are infallible")
     }
 }
 
