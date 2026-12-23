@@ -5,10 +5,10 @@ use kaspa_database::create_temp_db;
 use kaspa_database::prelude::{ConnBuilder, DbKey, VersionNamespaces};
 use kaspa_database::registry::DatabaseStorePrefixes;
 
-use super::super::SegmentTree;
-use super::super::records::{LeafScore, NodeCoordinate};
-use super::super::test_support::{AnchorInput, anchor_key};
-use super::super::tree::{TreeVersionIds, UmcTree};
+use super::super::super::SegmentTree;
+use super::super::super::records::{LeafScore, NodeCoordinate};
+use super::super::super::test_support::{AnchorInput, anchor_key};
+use super::super::super::tree::{TreeVersionIds, UmcTree};
 
 type Store = DbUmcTreeStore<u64, i64>;
 

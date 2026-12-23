@@ -25,30 +25,21 @@
 
 mod api;
 mod apply_events;
-mod cached_store;
-mod db_store;
-mod keys;
-#[cfg(test)]
-mod memory_store;
 mod records;
 mod segment_tree;
+mod storage;
 mod tree;
-mod umc_votes;
-mod version_cache;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use apply_events::{Arrival, VoteOutcome};
-pub use cached_store::{CachedUmcTreeStore, TreeCacheCapacities};
-pub use db_store::DbUmcTreeStore;
-pub use keys::{NodeKey, VersionKey};
-#[cfg(test)]
-pub use memory_store::MemoryUmcTreeStore;
 #[cfg(test)]
 pub use records::collect_scores;
 pub use records::{LeafScore, NodeCoordinate, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
 pub use segment_tree::SegmentTree;
+#[cfg(test)]
+pub use storage::MemoryUmcTreeStore;
+pub use storage::{CachedUmcTreeStore, DbUmcTreeStore, LatestVoteKey, NodeKey, TreeCacheCapacities, UmcVoteState, VersionKey};
 pub use tree::{AncestryProbe, TreeVersionIds, UmcTree};
-pub use umc_votes::{LatestVoteKey, UmcVoteState};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the
 /// key built from them, a one-leaf state published under a registered key, and

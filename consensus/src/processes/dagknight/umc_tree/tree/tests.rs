@@ -11,10 +11,10 @@ use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
+use super::super::MemoryUmcTreeStore;
 use super::super::api::UmcTreeStoreReader;
-use super::super::memory_store::MemoryUmcTreeStore;
-use super::super::cached_store::{CachedUmcTreeStore, TreeCacheCapacities};
 use super::super::test_support::{AnchorInput, anchor_key};
+use super::super::{CachedUmcTreeStore, TreeCacheCapacities};
 use crate::processes::dagknight::umc_voting::SignedWork;
 use kaspa_database::prelude::{VersionMap, VersionNamespaces};
 

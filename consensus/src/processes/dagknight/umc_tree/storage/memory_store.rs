@@ -9,10 +9,10 @@ use kaspa_database::prelude::{StoreError, StoreResult};
 use kaspa_database::registry::DatabaseStorePrefixes;
 use parking_lot::Mutex;
 
-use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
+use super::super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
+use super::super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
+use super::super::tree::{TreeVersionIds, UmcTree};
 use super::keys::{NodeKey, VersionKey};
-use super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
-use super::tree::{TreeVersionIds, UmcTree};
 use super::version_cache::VersionCache;
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
@@ -113,8 +113,8 @@ mod tests {
     use super::*;
     use kaspa_database::prelude::StoreError;
 
-    use super::super::SegmentTree;
-    use super::super::test_support::{AnchorInput, anchor_key, register};
+    use super::super::super::SegmentTree;
+    use super::super::super::test_support::{AnchorInput, anchor_key, register};
 
     /// The memory store keeps the first registration of a key: registering it
     /// again returns the same id without burning a new one, the state publishes
