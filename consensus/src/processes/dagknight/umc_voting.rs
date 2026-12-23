@@ -517,9 +517,9 @@ mod tree_voter_tests {
         assert_eq!(result.accepted, builder.qualifies(deficit), "the vote decides like the replay at the same deficit");
     }
 
-    /// The state's `anchor_version`: the id it extends, or `None` from scratch.
-    fn anchor_version(store: &CachedUmcTreeStore<Hash, SignedWork>, k: KType, id: u64) -> Option<u64> {
-        store.metadata(k, id).unwrap().expect("the state is published").anchor_version
+    /// The state's `inherited_version`: the id it extends, or `None` from scratch.
+    fn inherited_version(store: &CachedUmcTreeStore<Hash, SignedWork>, k: KType, id: u64) -> Option<u64> {
+        store.metadata(k, id).unwrap().expect("the state is published").inherited_version
     }
 
     /// `prefix` followed by `suffix`.
@@ -629,7 +629,7 @@ mod tree_voter_tests {
         let entry = incremental_rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
         assert_eq!(
-            anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
+            inherited_version(&incremental_rig.tree_store, fixture.k, entry.id),
             Some(first_head),
             "the new blue extends the first run's head, not a rebuild"
         );
@@ -681,7 +681,7 @@ mod tree_voter_tests {
         let side = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
         let entry = rig.tree_store.latest_vote(&side).unwrap().expect("the side published its run");
         assert_eq!(
-            anchor_version(&rig.tree_store, fixture.k, entry.id),
+            inherited_version(&rig.tree_store, fixture.k, entry.id),
             Some(rig.state_ids[&tip]),
             "the run rebuilt on the committed state instead of extending the first vote"
         );
@@ -726,7 +726,7 @@ mod tree_voter_tests {
         let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
         let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(
-            anchor_version(&rig.tree_store, fixture.k, entry.id),
+            inherited_version(&rig.tree_store, fixture.k, entry.id),
             Some(rig.state_ids[&fixture.virtual_cd.selected_parent]),
             "a changed color is not an extension: the run rebuilds on the committed state"
         );
@@ -862,7 +862,7 @@ mod tree_voter_tests {
         let entry = incremental_rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
         assert_eq!(
-            anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
+            inherited_version(&incremental_rig.tree_store, fixture.k, entry.id),
             Some(first_head),
             "the suffix state extends the first run's head, not a rebuild"
         );
@@ -904,7 +904,7 @@ mod tree_voter_tests {
         let extended = rig.tree_store.latest_vote(&key).unwrap().expect("the entry stands");
         assert_ne!(extended.id, first_id, "the run after a failing state extends it");
         assert_eq!(
-            anchor_version(&rig.tree_store, fixture.k, extended.id),
+            inherited_version(&rig.tree_store, fixture.k, extended.id),
             Some(first_id),
             "the extension chains to the failing state"
         );
@@ -1005,7 +1005,7 @@ mod tree_voter_tests {
         };
         let mut head = rig.tree_store.latest_vote(&key).unwrap().expect("the opening vote published").id;
         assert_eq!(
-            anchor_version(&rig.tree_store, fixture.k, head),
+            inherited_version(&rig.tree_store, fixture.k, head),
             Some(rig.state_ids[&tip]),
             "the opening run extends the tip's committed state"
         );
@@ -1043,7 +1043,7 @@ mod tree_voter_tests {
             let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the arrival's run published");
             assert!(entry.id > head, "each arrival takes a fresh head");
             assert_eq!(
-                anchor_version(&rig.tree_store, fixture.k, entry.id),
+                inherited_version(&rig.tree_store, fixture.k, entry.id),
                 Some(head),
                 "the arrival's state extends the previous head, not a rebuild"
             );
@@ -1107,7 +1107,7 @@ mod tree_voter_tests {
         let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.sp, sp, "the entry names the new selected parent");
         assert_eq!(
-            anchor_version(&rig.tree_store, fixture.k, entry.id),
+            inherited_version(&rig.tree_store, fixture.k, entry.id),
             Some(rig.state_ids[&sp]),
             "the moved run rebuilds on the new parent's committed state, not on the streak's head"
         );

@@ -151,7 +151,7 @@ fn publish_and_anchor_inheritance() {
 }
 
 /// A state publishes at the id its registration reserved, so a later
-/// builder opens it through `version_id_for_anchor`; nothing registers an
+/// builder opens it through `registered_version_id`; nothing registers an
 /// uninserted conflict; two keys publish at independent ids.
 #[test]
 fn registered_anchor_publishes_at_its_id() {
@@ -162,7 +162,7 @@ fn registered_anchor_publishes_at_its_id() {
         b.publish().unwrap()
     };
     let unregistered = anchor_key(AnchorInput { root: 1, pov: 1, k: 0 });
-    assert_eq!(store.version_id_for_anchor(&unregistered).unwrap(), None, "nothing registers an uninserted conflict");
+    assert_eq!(store.registered_version_id(&unregistered).unwrap(), None, "nothing registers an uninserted conflict");
     assert_eq!(store.metadata(0, v0).unwrap().map(|m| m.blue_count), Some(1), "the earlier state stands");
 
     let first = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
@@ -181,11 +181,11 @@ fn registered_anchor_publishes_at_its_id() {
         b.append_leaf(3);
         b.publish().unwrap()
     };
-    assert_eq!(store.version_id_for_anchor(&first).unwrap(), Some(v1));
-    assert_eq!(store.version_id_for_anchor(&second).unwrap(), Some(v2));
+    assert_eq!(store.registered_version_id(&first).unwrap(), Some(v1));
+    assert_eq!(store.registered_version_id(&second).unwrap(), Some(v2));
     assert_eq!((v1, v2), (first_id, second_id), "each state publishes at the id its registration reserved");
     assert_eq!(store.scores(0, v1).unwrap(), leaf_scores(&[(1, 0), (2, 0)]), "the first registered state is unchanged");
-    let resumed = store.version_id_for_anchor(&first).unwrap();
+    let resumed = store.registered_version_id(&first).unwrap();
     let b = begin_fresh(&store, 0, resumed);
     assert_eq!(b.scores(), leaf_scores(&[(1, 0), (2, 0)]));
 }
@@ -753,7 +753,7 @@ fn red_without_blue_ancestors_keeps_inherited_root() {
         store.metadata(0, version).unwrap().expect("version metadata").root_version,
         store.metadata(0, anchor).unwrap().expect("anchor metadata").root_version
     );
-    assert_eq!(store.metadata(0, version).unwrap().expect("version metadata").anchor_version, Some(anchor));
+    assert_eq!(store.metadata(0, version).unwrap().expect("version metadata").inherited_version, Some(anchor));
     check_published(&store, 0, anchor, &oracle, &events);
     check_published(&store, 0, version, &oracle, &events);
 }

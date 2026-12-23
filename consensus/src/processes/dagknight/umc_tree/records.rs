@@ -68,7 +68,7 @@ pub enum NodeRecord<T, S> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VersionMetadata {
     /// Version this state extends, or `None` for an initial state.
-    pub anchor_version: Option<u64>,
+    pub inherited_version: Option<u64>,
     /// Version of the root record, or `None` for an empty state.
     pub root_version: Option<u64>,
     /// Height of the root; `0` while the tree has at most one leaf.

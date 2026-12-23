@@ -26,9 +26,9 @@ pub struct PublishedVersion<T, S> {
 
 /// Read-only storage contract for published UMC tree records.
 pub trait UmcTreeStoreReader<T: Clone, S: Score> {
-    /// Look up the version ID registered for `anchor_key`. Returns `None`
+    /// Look up the version ID registered for `key`. Returns `None`
     /// if the key has no registration. Registration can precede tree storage.
-    fn version_id_for_anchor(&self, anchor_key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>>;
+    fn registered_version_id(&self, key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>>;
 
     /// Exact record at `(k, node.h, node.j, node.version)`; `None` if absent.
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>>;

@@ -62,8 +62,8 @@ impl<T: Clone, S: Score> MemoryUmcTreeStore<T, S> {
 }
 
 impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for MemoryUmcTreeStore<T, S> {
-    fn version_id_for_anchor(&self, anchor_key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
-        Ok(self.anchors.lock().get(anchor_key).copied())
+    fn registered_version_id(&self, key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
+        Ok(self.anchors.lock().get(key).copied())
     }
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
@@ -123,10 +123,10 @@ mod tests {
     fn publish_registers_anchor() {
         let store = MemoryUmcTreeStore::<u64, i64>::new();
         let key = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
-        assert_eq!(store.version_id_for_anchor(&key).unwrap(), None);
+        assert_eq!(store.registered_version_id(&key).unwrap(), None);
 
         let registered = register(&store, 0, key.clone()).unwrap();
-        assert_eq!(store.version_id_for_anchor(&key).unwrap(), Some(registered));
+        assert_eq!(store.registered_version_id(&key).unwrap(), Some(registered));
         assert_eq!(store.minimum_score(0, registered).unwrap(), Some(0), "the key resolves to the state published at its id");
         assert_eq!(store.register_version(key.clone()).unwrap(), registered, "re-registering burns no id");
         // The edge guard: a second state built at the same id is refused. It
@@ -136,7 +136,7 @@ mod tests {
         b.append_leaf(7);
         let error = b.publish().unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
-        assert_eq!(store.version_id_for_anchor(&key).unwrap(), Some(registered), "the first registration stands");
+        assert_eq!(store.registered_version_id(&key).unwrap(), Some(registered), "the first registration stands");
         let other = anchor_key(AnchorInput { root: 1, pov: 3, k: 0 });
         assert_eq!(store.register_version(other).unwrap(), registered + 1, "ids keep increasing");
     }

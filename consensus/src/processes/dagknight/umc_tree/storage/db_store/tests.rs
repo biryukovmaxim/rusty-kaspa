@@ -40,7 +40,7 @@ fn sample_version(version: u64, value: u64) -> PublishedVersion<u64, i64> {
     );
     PublishedVersion {
         version,
-        metadata: VersionMetadata { anchor_version: None, root_version: Some(version), root_height: 1, blue_count: 1 },
+        metadata: VersionMetadata { inherited_version: None, root_version: Some(version), root_height: 1, blue_count: 1 },
         records,
     }
 }
@@ -156,7 +156,7 @@ fn decode_error_carries_key_context() {
 }
 
 /// A state publishes under the id its registration reserved: the metadata
-/// lives at `(k, id)`, `version_id_for_anchor` agrees, and a second publication at
+/// lives at `(k, id)`, `registered_version_id` agrees, and a second publication at
 /// the id is refused with nothing written. Neither a publish nor its
 /// rejection advances an id.
 #[test]
@@ -167,7 +167,7 @@ fn publish_at_the_registered_id() {
     let id = store.register_version(key.clone()).unwrap();
     assert_eq!(id, 0);
     assert_eq!(store.commit_version(0, sample_version(id, 42)).unwrap(), id);
-    assert_eq!(store.version_id_for_anchor(&key).unwrap(), Some(id));
+    assert_eq!(store.registered_version_id(&key).unwrap(), Some(id));
     assert_eq!(store.metadata(0, id).unwrap().map(|m| m.blue_count), Some(1));
     assert_eq!(store.scores(0, id).unwrap(), leaf_scores(&[(42, 2)]), "the key resolves to the state published at its id");
     assert_eq!(
@@ -198,7 +198,7 @@ fn malformed_anchor_value_reads_error() {
     let prefix: u8 = DatabaseStorePrefixes::DagKnightConflictZoneVersions.into();
     db.put(DbKey::new(&[prefix], key.as_ref()), [0u8; 7].as_slice()).unwrap();
     // A fresh store bypasses the registering instance's cache.
-    let error = Store::new(db.clone(), version_map(db, 0)).version_id_for_anchor(&key).unwrap_err();
+    let error = Store::new(db.clone(), version_map(db, 0)).registered_version_id(&key).unwrap_err();
     assert!(matches!(error, StoreError::DataInconsistency(ref message) if message.contains("8 big-endian bytes")));
 }
 
@@ -281,7 +281,7 @@ fn prune_version_deletes_records_and_metadata() {
     assert_eq!(fresh.scores(0, id_newer).unwrap(), leaf_scores(&[(10, 1), (11, 1), (12, 1), (13, 1), (14, 1)]));
     assert_eq!(fresh.minimum_score(0, id_newer).unwrap(), Some(1));
     assert!(fresh.metadata(0, id_older).unwrap().is_none(), "the older state's metadata is gone");
-    assert_eq!(fresh.version_id_for_anchor(&key_older).unwrap(), Some(id_older), "the prune touches no registration");
+    assert_eq!(fresh.registered_version_id(&key_older).unwrap(), Some(id_older), "the prune touches no registration");
 }
 
 /// A version belongs to one partition: pruning it in its own k deletes its
@@ -322,5 +322,5 @@ fn prune_version_of_an_unpublished_id_changes_nothing() {
     db.write(batch).unwrap();
 
     assert_eq!(tree_counts(&db), (0, 0), "nothing in the tree namespaces changed");
-    assert_eq!(store.version_id_for_anchor(&key).unwrap(), Some(id), "the registration itself stands");
+    assert_eq!(store.registered_version_id(&key).unwrap(), Some(id), "the registration itself stands");
 }

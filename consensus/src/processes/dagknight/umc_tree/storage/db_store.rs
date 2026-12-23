@@ -104,8 +104,8 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for DbUmcTreeStore<T, S> {
-    fn version_id_for_anchor(&self, anchor_key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
-        self.anchors.get(anchor_key)
+    fn registered_version_id(&self, key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
+        self.anchors.get(key)
     }
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {

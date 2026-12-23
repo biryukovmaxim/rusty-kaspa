@@ -152,7 +152,7 @@ mod record_flags {
 /// Presence bits of the optional fields of a version-metadata value.
 mod metadata_flags {
     /// Anchor version present.
-    pub(super) const ANCHOR: u8 = 1 << 0;
+    pub(super) const INHERITED_VERSION: u8 = 1 << 0;
     /// Root version present.
     pub(super) const ROOT: u8 = 1 << 1;
 }
@@ -195,7 +195,7 @@ pub(crate) struct InternalWire<W, V> {
     right_version: U64,
 }
 
-/// Version-metadata value: `flags(1) | anchor_version(8 BE) | root_version(8 BE)
+/// Version-metadata value: `flags(1) | inherited_version(8 BE) | root_version(8 BE)
 /// | root_height(2 BE) | blue_count(8 BE)` = 27 bytes at every instantiation.
 /// Optional fields ride the [`metadata_flags`] presence bitmap.
 #[derive(TryFromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, Debug)]
@@ -203,8 +203,8 @@ pub(crate) struct InternalWire<W, V> {
 pub(crate) struct VersionMetadataWire {
     /// Presence bits of the optional fields ([`metadata_flags`]).
     flags: u8,
-    /// Version this state extends; ignored unless `ANCHOR` is set.
-    anchor_version: U64,
+    /// Version this state extends; ignored unless `INHERITED_VERSION` is set.
+    inherited_version: U64,
     /// Version of the root record; ignored unless `ROOT` is set.
     root_version: U64,
     /// Height of the root.
@@ -300,15 +300,15 @@ pub(crate) fn decode_node<T: ValueWire, S: ScoreWire>(bytes: &[u8]) -> Result<No
 /// Encode published-state metadata into its fixed-layout wire form.
 pub(crate) fn encode_metadata(metadata: &VersionMetadata) -> VersionMetadataWire {
     let mut flags = 0;
-    if metadata.anchor_version.is_some() {
-        flags |= metadata_flags::ANCHOR;
+    if metadata.inherited_version.is_some() {
+        flags |= metadata_flags::INHERITED_VERSION;
     }
     if metadata.root_version.is_some() {
         flags |= metadata_flags::ROOT;
     }
     VersionMetadataWire {
         flags,
-        anchor_version: U64::new(metadata.anchor_version.unwrap_or(0)),
+        inherited_version: U64::new(metadata.inherited_version.unwrap_or(0)),
         root_version: U64::new(metadata.root_version.unwrap_or(0)),
         root_height: U16::new(metadata.root_height),
         blue_count: U64::new(metadata.blue_count),
@@ -321,7 +321,7 @@ pub(crate) fn encode_metadata(metadata: &VersionMetadata) -> VersionMetadataWire
 pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<VersionMetadata, String> {
     let (wire, _tail) = VersionMetadataWire::try_read_from_prefix(bytes).map_err(|e| format!("version metadata: {e}"))?;
     Ok(VersionMetadata {
-        anchor_version: (wire.flags & metadata_flags::ANCHOR != 0).then(|| wire.anchor_version.get()),
+        inherited_version: (wire.flags & metadata_flags::INHERITED_VERSION != 0).then(|| wire.inherited_version.get()),
         root_version: (wire.flags & metadata_flags::ROOT != 0).then(|| wire.root_version.get()),
         root_height: wire.root_height.get(),
         blue_count: wire.blue_count.get(),
@@ -410,7 +410,7 @@ mod tests {
         // Metadata flags round-trip the same way.
         for anchor in [None, Some(3u64)] {
             for root in [None, Some(4u64)] {
-                let metadata = VersionMetadata { anchor_version: anchor, root_version: root, root_height: 5, blue_count: 6 };
+                let metadata = VersionMetadata { inherited_version: anchor, root_version: root, root_height: 5, blue_count: 6 };
                 assert_eq!(decode_metadata(encode_metadata(&metadata).as_bytes()).unwrap(), metadata);
             }
         }
@@ -432,7 +432,7 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(decode_node::<u64, i64>(&bytes[..len]).is_err(), "truncated at {len} must not decode");
         }
-        let metadata = VersionMetadata { anchor_version: None, root_version: Some(1), root_height: 2, blue_count: 3 };
+        let metadata = VersionMetadata { inherited_version: None, root_version: Some(1), root_height: 2, blue_count: 3 };
         assert!(decode_metadata(&encode_metadata(&metadata).as_bytes()[..26]).is_err());
     }
 
@@ -451,7 +451,7 @@ mod tests {
         let mut bytes = encode_node(&record).as_bytes().to_vec();
         bytes.extend_from_slice(&[0xEE; 8]); // a future trailing field this build does not know
         assert_eq!(decode_node(&bytes).unwrap(), record);
-        let metadata = VersionMetadata { anchor_version: Some(1), root_version: Some(2), root_height: 3, blue_count: 4 };
+        let metadata = VersionMetadata { inherited_version: Some(1), root_version: Some(2), root_height: 3, blue_count: 4 };
         let mut meta = encode_metadata(&metadata).as_bytes().to_vec();
         meta.push(0xAB);
         assert_eq!(decode_metadata(&meta).unwrap(), metadata);

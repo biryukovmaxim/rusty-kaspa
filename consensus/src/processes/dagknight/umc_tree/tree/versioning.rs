@@ -24,12 +24,12 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     /// `versions.output_version`.
     ///
     /// Panics when `versions.inherited_version` names no published state of partition `k`
-    /// (the builder expects anchor metadata to exist) or when the backing store
+    /// (the builder expects inherited version metadata to exist) or when the backing store
     /// read fails.
     pub(crate) fn open(store: &'a St, k: KType, versions: TreeVersionIds) -> Self {
-        let metadata = versions
-            .inherited_version
-            .map(|version| store.metadata(k, version).expect("anchor metadata read failed").expect("unknown anchor version"));
+        let metadata = versions.inherited_version.map(|version| {
+            store.metadata(k, version).expect("inherited version metadata read failed").expect("unknown inherited version")
+        });
         let (root_height, blue_count, root) = match &metadata {
             None => (0, 0, None),
             Some(m) => (m.root_height, m.blue_count, m.root_version.map(|v| NodeRef { version: v, h: m.root_height, j: 0 })),
@@ -38,7 +38,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             store,
             k,
             version: versions.output_version,
-            anchor_version: versions.inherited_version,
+            inherited_version: versions.inherited_version,
             buffer: HashMap::new(),
             root,
             root_height,
@@ -50,7 +50,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
     /// builder. The caller publishes the result at the id passed at `open`.
     pub fn into_published_version(mut self) -> PublishedVersion<T, S> {
         let metadata = VersionMetadata {
-            anchor_version: self.anchor_version,
+            inherited_version: self.inherited_version,
             root_version: self.root.map(|r| r.version),
             root_height: self.root_height,
             blue_count: self.blue_count,

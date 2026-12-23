@@ -34,7 +34,7 @@ pub struct UmcTree<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> {
     /// Version id under which this builder's records will be published.
     version: u64,
     /// Published state this builder extends, or `None` for an initial state.
-    anchor_version: Option<u64>,
+    inherited_version: Option<u64>,
     /// Copy-on-write buffer of records edited or created by this builder.
     buffer: HashMap<NodeCoordinate, NodeRecord<T, S>>,
     /// Working root; `None` while the tree is empty.

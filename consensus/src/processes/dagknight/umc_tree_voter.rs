@@ -130,8 +130,8 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let sp = ctx.virtual_cd.selected_parent;
         let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, sp, k, false);
         let committed = tree
-            .version_id_for_anchor(&committed_key)
-            .expect("anchor version lookup failed")
+            .registered_version_id(&committed_key)
+            .expect("registered version lookup failed")
             .expect("the virtual selected parent is a colored chain block, so it is registered");
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let vote_key = LatestVoteKey::new(ctx.conflict_genesis, k, nca);

@@ -108,7 +108,7 @@ fn leaf_state(version: u64, value: u64) -> PublishedVersion<u64, i64> {
     records.insert(NodeCoordinate { h: 0, j: 0 }, NodeRecord::Leaf { minimum: 0, value });
     PublishedVersion {
         version,
-        metadata: VersionMetadata { anchor_version: None, root_version: Some(version), root_height: 0, blue_count: 1 },
+        metadata: VersionMetadata { inherited_version: None, root_version: Some(version), root_height: 0, blue_count: 1 },
         records,
     }
 }
@@ -455,8 +455,8 @@ fn randomized_ops_match_unbounded_oracle() {
         };
         assert_eq!(version, oracle_version);
         anchor = Some(version);
-        assert_eq!(stores.version_id_for_anchor(&key).unwrap(), Some(version), "facade registered version {version}");
-        assert_eq!(oracle.version_id_for_anchor(&key).unwrap(), Some(version), "oracle registered version {version}");
+        assert_eq!(stores.registered_version_id(&key).unwrap(), Some(version), "facade registered version {version}");
+        assert_eq!(oracle.registered_version_id(&key).unwrap(), Some(version), "oracle registered version {version}");
         registered.push((key, version));
         assert_eq!(stores.scores(2, version).unwrap(), oracle.scores(2, oracle_version).unwrap(), "scores after version {version}");
         assert_eq!(
@@ -473,8 +473,8 @@ fn randomized_ops_match_unbounded_oracle() {
         );
     }
     for (cycle, (key, version)) in registered.iter().enumerate() {
-        assert_eq!(stores.version_id_for_anchor(key).unwrap(), Some(*version), "facade anchor of cycle {cycle}");
-        assert_eq!(oracle.version_id_for_anchor(key).unwrap(), Some(*version), "oracle anchor of cycle {cycle}");
+        assert_eq!(stores.registered_version_id(key).unwrap(), Some(*version), "facade anchor of cycle {cycle}");
+        assert_eq!(oracle.registered_version_id(key).unwrap(), Some(*version), "oracle anchor of cycle {cycle}");
     }
 }
 
@@ -501,20 +501,20 @@ fn anchor_cache_write_through_then_db_fallback() {
         "published anchors enter the cache, which never exceeds its capacity"
     );
     for (key, &version) in keys.iter().zip(&versions) {
-        assert_eq!(stores.version_id_for_anchor(key).unwrap(), Some(version));
+        assert_eq!(stores.registered_version_id(key).unwrap(), Some(version));
     }
     let (evicted, &evicted_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.anchors.is_cached(key)).unwrap();
-    assert_eq!(stores.version_id_for_anchor(evicted).unwrap(), Some(evicted_version), "served by the DB");
+    assert_eq!(stores.registered_version_id(evicted).unwrap(), Some(evicted_version), "served by the DB");
     assert!(stores.db.anchors.is_cached(evicted), "a read refills the cache");
 
-    let resumed = stores.version_id_for_anchor(&keys[0]).unwrap().unwrap();
+    let resumed = stores.registered_version_id(&keys[0]).unwrap().unwrap();
     let continued = publish_leaves(&stores, 0, Some(resumed), 10, 10);
     assert_eq!(stores.scores(0, continued).unwrap(), leaf_scores(&[(0, 0), (10, 0)]));
 
     let (uncached, &uncached_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.anchors.is_cached(key)).unwrap();
     let error = register(&stores, 0, uncached.clone()).unwrap_err();
     assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
-    assert_eq!(stores.version_id_for_anchor(uncached).unwrap(), Some(uncached_version));
+    assert_eq!(stores.registered_version_id(uncached).unwrap(), Some(uncached_version));
     assert!(stores.metadata(0, continued).unwrap().is_some(), "a rejected publish exposes no version");
 }
 
@@ -541,7 +541,7 @@ fn anchors_survive_restart() {
     drop(first);
 
     let restarted = facade(db, 1, 1, 1);
-    assert_eq!(restarted.version_id_for_anchor(&key).unwrap(), Some(published));
+    assert_eq!(restarted.registered_version_id(&key).unwrap(), Some(published));
     let extended = extend(&restarted, published);
     let oracle_extended = extend(&oracle, oracle_published);
     assert_eq!(restarted.scores(2, extended).unwrap(), oracle.scores(2, oracle_extended).unwrap());
@@ -562,8 +562,8 @@ fn registration_survives_restart_without_publish() {
     assert_eq!(next, id + 1, "reservations continue past the unpublished one");
 
     let fresh = facade(db, 1, 1, 0);
-    assert_eq!(fresh.version_id_for_anchor(&registered).unwrap(), Some(id));
-    assert_eq!(fresh.version_id_for_anchor(&unpublished).unwrap(), Some(next));
+    assert_eq!(fresh.registered_version_id(&registered).unwrap(), Some(id));
+    assert_eq!(fresh.registered_version_id(&unpublished).unwrap(), Some(next));
     let error = fresh.minimum_score(2, id).unwrap_err();
     assert!(
         matches!(error, StoreError::DataInconsistency(ref message) if message.contains("unknown umc version")),
@@ -614,7 +614,7 @@ fn late_publish_of_an_older_id_reads_from_the_database() {
     );
 
     // Every read of the older state is still served, through the DB fallback.
-    assert_eq!(stores.version_id_for_anchor(&older).unwrap(), Some(old_id));
+    assert_eq!(stores.registered_version_id(&older).unwrap(), Some(old_id));
     assert_eq!(stores.scores(0, old_id).unwrap(), leaf_scores(&[(10, 0)]));
     assert_eq!(stores.minimum_score(0, old_id).unwrap(), Some(0));
     assert_eq!(stores.scores(0, new_id).unwrap(), leaf_scores(&[(30, 0)]));
@@ -752,7 +752,7 @@ fn pruned_conflict_reclaims_every_namespace() {
         assert!(tree.metadata(k, id).unwrap().is_some());
     }
     for key in keys_a.iter().chain(&keys_b) {
-        assert!(tree.version_id_for_anchor(key).unwrap().is_some());
+        assert!(tree.registered_version_id(key).unwrap().is_some());
     }
     assert!(tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap().is_some(), "a leaf record only root a's latest state has");
     let survivor_before: Vec<StateSnapshot> = [x1, x2].iter().map(|&id| read_state(&tree, k, id)).collect();
@@ -817,10 +817,10 @@ fn pruned_conflict_reclaims_every_namespace() {
 
     // The caches are honest: no pruned key or record is served again.
     for key in &keys_a {
-        assert_eq!(tree.version_id_for_anchor(key).unwrap(), None, "a pruned key resolves to nothing");
+        assert_eq!(tree.registered_version_id(key).unwrap(), None, "a pruned key resolves to nothing");
     }
     for (key, id) in keys_b.iter().zip([x1, x2]) {
-        assert_eq!(tree.version_id_for_anchor(key).unwrap(), Some(id), "a surviving key still resolves");
+        assert_eq!(tree.registered_version_id(key).unwrap(), Some(id), "a surviving key still resolves");
     }
     assert_eq!(tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap(), None, "root a's own coordinate serves nothing");
     assert!(tree.get_node(k, NodeRef { version: x1, h: 0, j: 0 }).unwrap().is_some(), "the survivor's leaf answers");
