@@ -9,6 +9,7 @@ mod store_api;
 mod test_memory_store;
 mod umc_votes;
 mod version_cache;
+mod vote_encoding;
 
 pub use cached_store::{CachedUmcTreeStore, TreeCacheCapacities};
 pub use db_store::DbUmcTreeStore;
