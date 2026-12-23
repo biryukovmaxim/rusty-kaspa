@@ -8,6 +8,7 @@ use kaspa_hashes::Hash;
 use crate::processes::ghostdag::ordering::SortableBlock;
 
 pub mod chain_coloring_iterator;
+pub mod evaluate_umc_vote;
 pub mod manager;
 pub mod protocol;
 pub mod rank_search;
@@ -17,7 +18,6 @@ pub mod topology_iterator;
 #[cfg(test)]
 mod umc_baseline;
 pub mod umc_tree;
-pub mod umc_tree_voter;
 pub mod umc_voting;
 
 pub use stores::DagKnightStores;

@@ -22,11 +22,11 @@ use crate::{
     processes::{
         dagknight::{
             DagknightCounters, GroupMetadata,
+            evaluate_umc_vote::{TreeUmcVoter, umc_deficit_work},
             manager::ConflictZoneManager,
             rank_search::RankSearcher,
             tie_breaking::{DagknightTieBreaker, TieBreakContext, TieBreaker},
             umc_tree::CachedUmcTreeStore,
-            umc_tree_voter::{TreeUmcVoter, umc_deficit_work},
             umc_voting::VoteResult,
         },
         ghostdag::ordering::SortableBlock,
@@ -389,6 +389,8 @@ impl<
     }
 }
 
+// TODO: Remove the legacy cascade implementation through CascadeContext and
+// update the protocol notes above to describe the tree-backed UMC vote.
 mod ct {
     use super::*;
     use std::{

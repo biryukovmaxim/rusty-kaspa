@@ -1,22 +1,8 @@
-//! The tree-based UMC vote: the virtual mergeset is applied over the published
-//! UMC tree states and the zone qualifies when the working tree's root minimum
-//! stays within the deficit. Every vote publishes its working tree as a
-//! vote state, so the next vote for the same side extends it instead of
-//! replaying the mergeset.
+//! Tree-backed UMC voting.
 //!
-//! A run extends the side's previous run when it selects the same parent,
-//! every arrival of the previous run is among its own arrivals with the same
-//! color, and no arrival new to the run is an ancestor of one already applied.
-//! Only the arrivals new to the run are applied, in the new run's order.
-//!
-//! That equals a from-scratch replay over the same arrivals. The combined
-//! order is topological, and in a topological order the scores do not depend
-//! on the arrangement of the leaves while the blue set stays a K-cluster: the
-//! builder repairs non-ancestor leaves within the last `2k-1` leaves, and a
-//! K-cluster keeps every arrival's incomparable leaves there whatever the leaf
-//! order. The ancestry condition covers what order alone does not: a block
-//! that was gray for the previous vote (own side, so never an arrival) can
-//! turn blue later while an arrival descending from it stays in the mergeset.
+//! A vote builds its events from the virtual mergeset, resumes a saved tree
+//! version, and applies only the events that still need to be counted. The
+//! tree's minimum score determines whether the subgroup meets the deficit.
 
 use std::sync::Arc;
 
@@ -154,9 +140,22 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         }
     }
 
-    /// What this vote's run builds on: the side's previous run when it can be
-    /// extended (the module doc states the conditions), otherwise the selected
-    /// parent's committed state with the whole run.
+    /// Resume from the last saved vote when its events can be reused.
+    /// Otherwise, start from the selected parent's committed tree.
+    ///
+    /// A run extends the side's previous run when it selects the same parent,
+    /// every arrival of the previous run is among its own arrivals with the same
+    /// color, and no arrival new to the run is an ancestor of one already applied.
+    /// Only the arrivals new to the run are applied, in the new run's order.
+    ///
+    /// That equals a from-scratch replay over the same arrivals. The combined
+    /// order is topological, and in a topological order the scores do not depend
+    /// on the arrangement of the leaves while the blue set stays a K-cluster: the
+    /// builder repairs non-ancestor leaves within the last `2k-1` leaves, and a
+    /// K-cluster keeps every arrival's incomparable leaves there whatever the leaf
+    /// order. The ancestry condition covers what order alone does not: a block
+    /// that was gray for the previous vote (own side, so never an arrival) can
+    /// turn blue later while an arrival descending from it stays in the mergeset.
     fn plan_vote_resume(
         &self,
         tree: &CachedUmcTreeStore<Hash, SignedWork>,
@@ -187,3 +186,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         VoteResume { extends: entry.id, run }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::arc_with_non_send_sync)]
+mod tests;
