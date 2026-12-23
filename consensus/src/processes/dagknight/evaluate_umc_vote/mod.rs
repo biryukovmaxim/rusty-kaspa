@@ -62,11 +62,10 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 
 /// What a vote's run builds on, and the arrivals it still has to apply.
 struct VoteResume {
-    /// Published state the run extends: the side's previous run, or the
-    /// selected parent's committed state when there is nothing to extend.
-    extends: u64,
-    /// Arrivals to apply over `extends`, in order.
-    run: Vec<Arrival<Hash, SignedWork>>,
+    /// The reusable saved vote or the selected parent's committed version.
+    base_version: u64,
+    /// Events to apply in order on top of the base version.
+    remaining_events: Vec<Arrival<Hash, SignedWork>>,
 }
 
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for TreeUmcVoter<O, R> {
@@ -100,7 +99,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events
     }
 
-    /// Resolve the vote over `events`: build on what [`Self::plan_vote_resume`]
+    /// Resolve the vote over `events`: build on what [`Self::resolve_vote_resume`]
     /// picks, apply the arrivals still missing and publish the result as the
     /// side's vote state whatever the deficit says. A pure repeat of the
     /// previous vote is answered from the published state. Returns the
@@ -121,19 +120,20 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             .expect("the virtual selected parent is a colored chain block, so it is registered");
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let vote_key = LatestVoteKey::new(ctx.conflict_genesis, k, nca);
-        let resume = self.plan_vote_resume(tree, &vote_key, sp, events, committed);
+        let resume = self.resolve_vote_resume(tree, &vote_key, sp, events, committed);
 
-        if resume.run.is_empty() {
+        if resume.remaining_events.is_empty() {
             // A pure repeat of the previous vote: the published state answers.
-            let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("saved vote qualification read failed");
-            let minimum = tree.minimum_score(k, resume.extends).expect("saved vote minimum read failed");
+            let accepted = tree.qualifies(k, resume.base_version, self.deficit).expect("saved vote qualification read failed");
+            let minimum = tree.minimum_score(k, resume.base_version).expect("saved vote minimum read failed");
             (accepted, minimum)
         } else {
             // A fresh run, or a suffix on top of the previous one: publish at a
             // fresh unanchored id so the next vote for the side can extend it.
             let output_version = tree.reserve_id().expect("id reservation failed");
-            let mut umc_tree = tree.open_tree(k, TreeVersionIds { inherited_version: Some(resume.extends), output_version });
-            let VoteOutcome { accepted, minimum } = umc_tree.apply_events(resume.run.iter().copied(), self.deficit, is_ancestor);
+            let mut umc_tree = tree.open_tree(k, TreeVersionIds { inherited_version: Some(resume.base_version), output_version });
+            let VoteOutcome { accepted, minimum } =
+                umc_tree.apply_events(resume.remaining_events.iter().copied(), self.deficit, is_ancestor);
             let entry = UmcVoteState { id: output_version, sp, events: events.to_vec() };
             tree.commit_vote(k, umc_tree.into_published_version(), &vote_key, &entry).expect("vote commit failed");
             (accepted, minimum)
@@ -156,7 +156,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     /// order. The ancestry condition covers what order alone does not: a block
     /// that was gray for the previous vote (own side, so never an arrival) can
     /// turn blue later while an arrival descending from it stays in the mergeset.
-    fn plan_vote_resume(
+    fn resolve_vote_resume(
         &self,
         tree: &CachedUmcTreeStore<Hash, SignedWork>,
         vote_key: &LatestVoteKey,
@@ -166,24 +166,24 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     ) -> VoteResume {
         let previous = tree.latest_vote(vote_key).expect("saved vote read failed");
         let Some(entry) = previous else {
-            return VoteResume { extends: committed, run: events.to_vec() };
+            return VoteResume { base_version: committed, remaining_events: events.to_vec() };
         };
         // An arrival counts as applied only with the color the previous run gave
         // its block: a new block can turn a mergeset block red.
         let applied: BlockHashMap<bool> = entry.events.iter().map(|arrival| (arrival.block, arrival.blue)).collect();
         let arrivals: BlockHashMap<bool> = events.iter().map(|arrival| (arrival.block, arrival.blue)).collect();
-        let run: Vec<Arrival<Hash, SignedWork>> =
+        let remaining_events: Vec<Arrival<Hash, SignedWork>> =
             events.iter().copied().filter(|arrival| applied.get(&arrival.block) != Some(&arrival.blue)).collect();
         // Topological order: an arrival new to the run may not be an ancestor of
         // one the run already applied. Every new arrival is checked, red ones
         // too: a needless rebuild costs a replay, a wrong extension a vote.
-        let keeps_order = run
+        let keeps_order = remaining_events
             .iter()
             .all(|fresh| entry.events.iter().all(|old| !self.reachability_service.is_dag_ancestor_of(fresh.block, old.block)));
         if entry.sp != sp || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) || !keeps_order {
-            return VoteResume { extends: committed, run: events.to_vec() };
+            return VoteResume { base_version: committed, remaining_events: events.to_vec() };
         }
-        VoteResume { extends: entry.id, run }
+        VoteResume { base_version: entry.id, remaining_events }
     }
 }
 
