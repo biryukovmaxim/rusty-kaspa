@@ -232,7 +232,7 @@ mod tests {
     use kaspa_database::prelude::{CachePolicy, ConnBuilder, StoreError, VersionNamespaces};
 
     use super::super::SegmentTree;
-    use super::super::mem::MemoryUmcTreeStore;
+    use super::super::memory_store::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
     use super::super::records::NodeCoordinate;
     use super::super::test_support::{AnchorInput, anchor_key, register};

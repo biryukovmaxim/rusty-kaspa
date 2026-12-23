@@ -25,7 +25,7 @@ mod cache;
 mod db;
 mod keys;
 #[cfg(test)]
-mod mem;
+mod memory_store;
 mod records;
 mod segment_tree;
 mod stores;
@@ -37,7 +37,7 @@ pub use apply_events::{Arrival, VoteOutcome};
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, VersionKey};
 #[cfg(test)]
-pub use mem::MemoryUmcTreeStore;
+pub use memory_store::MemoryUmcTreeStore;
 #[cfg(test)]
 pub use records::collect_scores;
 pub use records::{LeafScore, NodeCoordinate, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
