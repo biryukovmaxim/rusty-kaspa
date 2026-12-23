@@ -16,9 +16,11 @@ use super::records::{LeafScore, collect_scores};
 use super::records::{
     NodeCoordinate, NodeRecord, NodeRef, Score, child_of, leaf_range, min_opt, range_fully_contains, ranges_are_disjoint, split_range,
 };
-use super::segment_tree::SegmentTree;
+use super::segment_tree_interface::SegmentTree;
 
+mod apply_events;
 mod versioning;
+pub use apply_events::{Arrival, VoteOutcome};
 pub use versioning::TreeVersionIds;
 
 /// One mutable working tree over any `UmcTreeStore`: copies records on first
@@ -169,7 +171,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
 
     /// Nonancestor leaf indices inside the `2k-1` positions ending at `end`
     /// (exclusive); at `k == 0` the window is empty and nothing is scanned.
-    pub(super) fn holes_before(&self, end: u64, block: &T, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) -> Vec<u64> {
+    fn holes_before(&self, end: u64, block: &T, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) -> Vec<u64> {
         let start = end.saturating_sub((2 * u64::from(self.k)).saturating_sub(1));
         let mut holes = Vec::new();
         self.scan_leaves(start..end, &mut |i, leaf| {

@@ -24,7 +24,7 @@ use crate::model::stores::{
 use crate::processes::dagknight::stores::DagKnightStores;
 use crate::processes::dagknight::umc_tree::SegmentTree;
 use crate::processes::dagknight::umc_tree::{
-    AncestryProbe, Arrival, CachedUmcTreeStore, LatestVoteKey, MemoryUmcTreeStore, TreeCacheCapacities, TreeVersionIds,
+    AncestryProbe, Arrival, CachedUmcTreeStore, LatestVoteKey, TestMemoryUmcTreeStore, TreeCacheCapacities, TreeVersionIds,
     UmcTreeStore, UmcTreeStoreReader, test_support::test_facade,
 };
 use crate::processes::difficulty::calc_work;
@@ -61,7 +61,7 @@ fn tree_vote_matches_a_from_scratch_replay_of_the_zone_events() {
     let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
     let result = voter.vote(&fixture.context());
 
-    let store = MemoryUmcTreeStore::<Hash, SignedWork>::new();
+    let store = TestMemoryUmcTreeStore::<Hash, SignedWork>::new();
     let probe = fixture.ancestry_probe();
     let output_version = store.allocate_version_id().unwrap();
     let mut builder = store.open_tree(fixture.k, TreeVersionIds { inherited_version: None, output_version });

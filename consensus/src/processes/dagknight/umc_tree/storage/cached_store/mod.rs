@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
 use super::super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
-use super::super::tree::{TreeVersionIds, UmcTree};
+use super::super::versioned_umc_tree::{TreeVersionIds, UmcTree};
 use super::db_store::DbUmcTreeStore;
 use super::encoding::{ScoreWire, ValueWire};
 use super::keys::{NodeKey, VersionKey};

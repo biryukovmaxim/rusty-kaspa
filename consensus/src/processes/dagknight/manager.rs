@@ -656,8 +656,8 @@ mod tests {
     };
     use crate::processes::dagknight::stores::DagKnightStores;
     use crate::processes::dagknight::umc_tree::{
-        CachedUmcTreeStore, LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, TreeCacheCapacities, UmcTreeStore, UmcTreeStoreReader,
-        VersionMetadata,
+        CachedUmcTreeStore, LeafScore, NodeRecord, NodeRef, TestMemoryUmcTreeStore, TreeCacheCapacities, UmcTreeStore,
+        UmcTreeStoreReader, VersionMetadata,
     };
     use crate::processes::dagknight::umc_voting::SignedWork;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
@@ -1328,7 +1328,7 @@ mod tests {
     /// A committed manager's tree store over nothing in particular, for tests
     /// that color blocks but never look at a UMC state.
     fn bare_tree() -> Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync> {
-        Arc::new(MemoryUmcTreeStore::<Hash, SignedWork>::new())
+        Arc::new(TestMemoryUmcTreeStore::<Hash, SignedWork>::new())
     }
 
     /// The shared-id-image store rig for the state-building tests: one

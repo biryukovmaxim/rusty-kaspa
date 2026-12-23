@@ -10,7 +10,7 @@ use kaspa_database::registry::DatabaseStorePrefixes;
 use parking_lot::Mutex;
 
 use super::super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
-use super::super::tree::{TreeVersionIds, UmcTree};
+use super::super::versioned_umc_tree::{TreeVersionIds, UmcTree};
 use super::keys::{NodeKey, VersionKey};
 use super::store_api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::version_cache::VersionCache;
@@ -20,7 +20,7 @@ use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 ///
 /// Reads never fail and nothing is ever evicted. Registration and id allocation
 /// draw from the store's own id space, independent of any database.
-pub struct MemoryUmcTreeStore<T, S> {
+pub struct TestMemoryUmcTreeStore<T, S> {
     /// Next id to hand out; ids are never reused.
     next_version_id: AtomicU64,
     /// Published node records keyed exactly as the database level keys them.
@@ -31,7 +31,7 @@ pub struct MemoryUmcTreeStore<T, S> {
     anchors: Mutex<HashMap<ConflictZoneColoringKey, u64>>,
 }
 
-impl<T, S> Default for MemoryUmcTreeStore<T, S> {
+impl<T, S> Default for TestMemoryUmcTreeStore<T, S> {
     fn default() -> Self {
         Self {
             next_version_id: AtomicU64::new(0),
@@ -42,7 +42,7 @@ impl<T, S> Default for MemoryUmcTreeStore<T, S> {
     }
 }
 
-impl<T: Clone, S: Score> MemoryUmcTreeStore<T, S> {
+impl<T: Clone, S: Score> TestMemoryUmcTreeStore<T, S> {
     /// Empty store with the id counter at zero.
     pub fn new() -> Self {
         Self::default()
@@ -61,7 +61,7 @@ impl<T: Clone, S: Score> MemoryUmcTreeStore<T, S> {
     }
 }
 
-impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for MemoryUmcTreeStore<T, S> {
+impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for TestMemoryUmcTreeStore<T, S> {
     fn registered_version_id(&self, key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
         Ok(self.anchors.lock().get(key).copied())
     }
@@ -77,7 +77,7 @@ impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for MemoryUmcTreeStore<T, S> {
     }
 }
 
-impl<T: Clone, S: Score> UmcTreeStore<T, S> for MemoryUmcTreeStore<T, S> {
+impl<T: Clone, S: Score> UmcTreeStore<T, S> for TestMemoryUmcTreeStore<T, S> {
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
         let mut anchors = self.anchors.lock();
         if let Some(&version) = anchors.get(&key) {
@@ -121,7 +121,7 @@ mod tests {
     /// at that id, and a second state at the same id is refused.
     #[test]
     fn publish_registers_anchor() {
-        let store = MemoryUmcTreeStore::<u64, i64>::new();
+        let store = TestMemoryUmcTreeStore::<u64, i64>::new();
         let key = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
         assert_eq!(store.registered_version_id(&key).unwrap(), None);
 

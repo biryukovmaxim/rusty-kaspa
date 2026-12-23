@@ -8,7 +8,7 @@ use kaspa_database::registry::DatabaseStorePrefixes;
 use super::super::super::SegmentTree;
 use super::super::super::records::{LeafScore, NodeCoordinate};
 use super::super::super::test_support::{AnchorInput, anchor_key};
-use super::super::super::tree::{TreeVersionIds, UmcTree};
+use super::super::super::versioned_umc_tree::{TreeVersionIds, UmcTree};
 
 type Store = DbUmcTreeStore<u64, i64>;
 

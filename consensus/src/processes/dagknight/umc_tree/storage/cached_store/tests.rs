@@ -8,7 +8,7 @@ use super::super::super::SegmentTree;
 use super::super::super::records::LeafScore;
 use super::super::super::records::NodeCoordinate;
 use super::super::super::test_support::{AnchorInput, anchor_key, register};
-use super::super::memory_store::MemoryUmcTreeStore;
+use super::super::test_memory_store::TestMemoryUmcTreeStore;
 use kaspa_database::prelude::DbKey;
 use kaspa_database::registry::DatabaseStorePrefixes;
 
@@ -71,7 +71,7 @@ fn committed_version_is_cached_and_reads_fall_back_after_eviction() {
 fn cached_reads_match_an_exact_store() {
     let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     let facade = facade(db, 100, 100, 0);
-    let memory = MemoryUmcTreeStore::<u64, i64>::new();
+    let memory = TestMemoryUmcTreeStore::<u64, i64>::new();
     let mut anchor_f = None;
     let mut anchor_m = None;
     let mut versions = Vec::new();
@@ -316,7 +316,7 @@ fn cleared_caches_anchor_builder_descends_via_db() {
     }
     let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     let stores = facade(db, 4, 2, 0);
-    let oracle = MemoryUmcTreeStore::<u64, i64>::new();
+    let oracle = TestMemoryUmcTreeStore::<u64, i64>::new();
     let v0 = build_v0(&stores, 0);
     let o0 = build_v0(&oracle, 0);
     assert_eq!(v0, o0);
@@ -410,7 +410,7 @@ fn randomized_ops_match_unbounded_oracle() {
     }
     let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     let stores = facade(db, 5, 2, 4);
-    let oracle = MemoryUmcTreeStore::<u64, i64>::new();
+    let oracle = TestMemoryUmcTreeStore::<u64, i64>::new();
     let mut rng = Rng(0x5EED_CAFE_F00D_1234);
     let mut anchor = None;
     let mut next_value = 0u64;
@@ -533,7 +533,7 @@ fn anchors_survive_restart() {
     }
     let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     let key = anchor_key(AnchorInput { root: 7, pov: 9, k: 2 });
-    let oracle = MemoryUmcTreeStore::<u64, i64>::new();
+    let oracle = TestMemoryUmcTreeStore::<u64, i64>::new();
     let first = facade(db.clone(), 1, 1, 1);
     let published = register(&first, 2, key.clone()).unwrap();
     let oracle_published = register(&oracle, 2, key.clone()).unwrap();

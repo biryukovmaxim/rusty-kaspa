@@ -1,7 +1,8 @@
 //! Applies work-weighted votes to a working tree. The tree provides leaf
 //! order, ancestry lookups, and score updates.
 
-use super::{AncestryProbe, Score, SegmentTree, UmcTree, UmcTreeStore};
+use super::super::{Score, SegmentTree, UmcTreeStore};
+use super::{AncestryProbe, UmcTree};
 
 /// One supplied block arrival: the block itself, its color, and the work-weighted
 /// vote it contributes to every blue ancestor's score.

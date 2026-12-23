@@ -11,14 +11,14 @@ use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
-use super::super::MemoryUmcTreeStore;
+use super::super::TestMemoryUmcTreeStore;
 use super::super::UmcTreeStoreReader;
 use super::super::test_support::{AnchorInput, anchor_key};
 use super::super::{CachedUmcTreeStore, TreeCacheCapacities};
 use crate::processes::dagknight::umc_voting::SignedWork;
 use kaspa_database::prelude::{VersionMap, VersionNamespaces};
 
-type Store = MemoryUmcTreeStore<u64, i64>;
+type Store = TestMemoryUmcTreeStore<u64, i64>;
 
 fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
     pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
@@ -895,7 +895,7 @@ fn apply_events_matches_individual_votes() {
 #[test]
 fn signed_work_scores_negate_end_to_end() {
     let work = |n: u64| SignedWork::from(Uint192::from_u64(n));
-    let store = MemoryUmcTreeStore::<u64, SignedWork>::new();
+    let store = TestMemoryUmcTreeStore::<u64, SignedWork>::new();
     let output_version = store.allocate_version_id().unwrap();
     let mut b = UmcTree::open(&store, 1, TreeVersionIds { inherited_version: None, output_version });
     b.apply_vote(Arrival { block: 0, blue: true, work: work(7) }, &chain_ancestry);
