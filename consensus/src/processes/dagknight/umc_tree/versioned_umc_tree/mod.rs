@@ -19,10 +19,10 @@ use super::records::{
 use super::records::{LeafScore, collect_scores};
 use super::segment_tree_interface::SegmentTree;
 
-mod apply_events;
 mod versioning;
-pub use apply_events::{Arrival, VoteOutcome};
+mod vote_processing;
 pub use versioning::TreeVersionIds;
+pub use vote_processing::{Arrival, VoteOutcome};
 
 /// One mutable working tree over any `UmcTreeStore`: copies records on first
 /// edit, buffers them, and publishes them as one immutable version.
