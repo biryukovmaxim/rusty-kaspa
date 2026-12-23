@@ -59,13 +59,13 @@ fn lazy_root_addition_leaves_leaf_records_untouched() {
         b.append_leaf(v);
     }
     // Scores [3,2,1,0].
-    b.range_add(0, 1, 3);
-    b.range_add(1, 2, 2);
-    b.range_add(2, 3, 1);
+    b.range_add(0..1, 3);
+    b.range_add(1..2, 2);
+    b.range_add(2..3, 1);
     assert_eq!(b.scores(), leaf_scores(&[(0, 3), (1, 2), (2, 1), (3, 0)]));
 
     // A red under all four: one root-wide subtraction, leaf records unchanged.
-    b.range_add(0, 4, -1);
+    b.range_add(0..4, -1);
     assert_eq!(b.scores(), leaf_scores(&[(0, 2), (1, 1), (2, 0), (3, -1)]));
     assert_eq!(b.minimum_score(), Some(-1));
     let NodeRecord::Internal { pending_addition, .. } = b.load(b.root.unwrap()) else { panic!("internal root") };
@@ -83,11 +83,11 @@ fn grow_root_migration_applies_pendings() {
     for v in 0..4 {
         b.append_leaf(v);
     }
-    b.range_add(0, 1, 3);
-    b.range_add(1, 2, 2);
-    b.range_add(2, 3, 1);
+    b.range_add(0..1, 3);
+    b.range_add(1..2, 2);
+    b.range_add(2..3, 1);
     // Park a pending addition at the root before growing: effective [5,4,3,2].
-    b.range_add(0, 4, 2);
+    b.range_add(0..4, 2);
     // Appending at capacity 4 triggers the migration to a height-3 tree.
     b.append_leaf(4);
     assert_eq!(b.blue_count(), 5);
@@ -107,10 +107,10 @@ fn correct_holes_matches_spec_example() {
         b.append_leaf(v);
     }
     // K=1 worked example: scores [3,1,1,0]; red x from c: subtract [0,3), undo the hole at 1.
-    b.range_add(0, 1, 3);
-    b.range_add(1, 2, 1);
-    b.range_add(2, 3, 1);
-    b.range_add(0, 3, -1);
+    b.range_add(0..1, 3);
+    b.range_add(1..2, 1);
+    b.range_add(2..3, 1);
+    b.range_add(0..3, -1);
     b.correct_holes(&[1], 1);
     assert_eq!(b.scores(), leaf_scores(&[(0, 2), (1, 1), (2, 0), (3, 0)]));
 }
@@ -125,7 +125,7 @@ fn publish_and_anchor_inheritance() {
         let mut b = begin_fresh(&store, 0, None);
         b.append_leaf(10);
         b.append_leaf(11);
-        b.range_add(0, 2, 5);
+        b.range_add(0..2, 5);
         let v0 = b.publish().unwrap();
         assert_eq!(v0, 0, "the first plain publish takes the first id");
         v0
@@ -198,9 +198,9 @@ fn scan_leaves_reads_without_pushing() {
     for v in 0..4 {
         b.append_leaf(v);
     }
-    b.range_add(0, 4, 7);
+    b.range_add(0..4, 7);
     let mut scanned = Vec::new();
-    b.scan_leaves(1, 3, &mut |j, v| scanned.push((j, *v)));
+    b.scan_leaves(1..3, &mut |j, v| scanned.push((j, *v)));
     assert_eq!(scanned, vec![(1, 1), (2, 2)]);
 }
 
@@ -219,10 +219,10 @@ fn algorithm_against_facade_over_temp_db() {
         for v in 0..4 {
             b.append_leaf(v);
         }
-        b.range_add(0, 1, 3);
-        b.range_add(1, 2, 1);
-        b.range_add(2, 3, 1);
-        b.range_add(0, 3, -1);
+        b.range_add(0..1, 3);
+        b.range_add(1..2, 1);
+        b.range_add(2..3, 1);
+        b.range_add(0..3, -1);
         b.correct_holes(&[1], 1);
         b.publish().unwrap()
     };
@@ -230,7 +230,7 @@ fn algorithm_against_facade_over_temp_db() {
     let v1 = {
         let mut b = begin_fresh(&stores, 3, Some(v0));
         b.append_leaf(4);
-        b.range_add(0, 5, 5);
+        b.range_add(0..5, 5);
         b.publish().unwrap()
     };
     assert_eq!(stores.scores(3, v1).unwrap(), leaf_scores(&[(0, 7), (1, 6), (2, 5), (3, 5), (4, 5)]));
@@ -319,9 +319,9 @@ fn latest_blue_ancestor_is_read_only() {
     for v in 0..4 {
         b.append_leaf(v);
     }
-    b.range_add(0, 1, 3);
+    b.range_add(0..1, 3);
     // Park a root-wide lazy addition: leaf records stay at [3,0,0,0].
-    b.range_add(0, 4, 7);
+    b.range_add(0..4, 7);
     let scores = b.scores();
     let minimum = b.minimum_score();
     let buffer_len = b.buffer.len();

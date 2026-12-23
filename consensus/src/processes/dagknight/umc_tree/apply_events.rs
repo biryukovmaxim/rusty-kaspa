@@ -55,7 +55,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
         if arrival.blue {
             let n = self.leaf_count();
             let holes = self.holes_before(n, &arrival.block, is_ancestor);
-            self.range_add(0, n, arrival.work);
+            self.range_add(0..n, arrival.work);
             self.correct_holes(&holes, -arrival.work);
             self.append_leaf(arrival.block);
         } else if let Some(p) = self.latest_blue_ancestor(&arrival.block, is_ancestor) {
@@ -64,7 +64,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             // non-ancestor holes scanned strictly below it (`p` itself is
             // an ancestor, so it stays penalized).
             let holes = self.holes_before(p, &arrival.block, is_ancestor);
-            self.range_add(0, p + 1, -arrival.work);
+            self.range_add(0..p + 1, -arrival.work);
             self.correct_holes(&holes, arrival.work);
         }
     }

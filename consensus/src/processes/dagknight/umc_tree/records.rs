@@ -5,7 +5,7 @@
 //! Records are immutable once published; a record is identified by the version
 //! that wrote it plus its tree coordinate.
 
-use std::ops::Neg;
+use std::ops::{Neg, Range};
 
 use num_traits::Zero;
 use zerocopy::byteorder::big_endian::{I64, U16, U64};
@@ -405,16 +405,30 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<VersionMetadata, String> {
     })
 }
 
-/// Leaf range covered by `r`: `[j << h, (j+1) << h)`.
+/// Half-open range of leaf indices covered by a node at this height and position.
 #[inline]
-pub(crate) fn bounds(r: NodeRef) -> (u64, u64) {
-    (r.j << r.h, (r.j + 1) << r.h)
+pub(super) fn leaf_range(height: u16, position: u64) -> Range<u64> {
+    (position << height)..((position + 1) << height)
 }
 
-/// First leaf index in the right half of an internal node.
+/// Half-open ranges that only touch at a boundary are disjoint.
 #[inline]
-pub(super) fn split_index(height: u16, position: u64) -> u64 {
-    (2 * position + 1) << (height - 1)
+pub(super) fn ranges_are_disjoint(first: &Range<u64>, second: &Range<u64>) -> bool {
+    first.end <= second.start || second.end <= first.start
+}
+
+/// Returns whether the outer range contains the entire inner range.
+#[inline]
+pub(super) fn range_fully_contains(outer: &Range<u64>, inner: &Range<u64>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// Split an internal node's leaf range into its left and right child ranges.
+#[inline]
+pub(super) fn split_range(range: &Range<u64>) -> (Range<u64>, Range<u64>) {
+    debug_assert!(range.end - range.start > 1, "cannot split a leaf range");
+    let midpoint = range.start.midpoint(range.end);
+    (range.start..midpoint, midpoint..range.end)
 }
 
 /// Child of an internal `parent` on `side` (0 = left, 1 = right), or `None` when absent.

@@ -374,7 +374,7 @@ mod tests {
             let mut b = begin_fresh(&stores, 0, None);
             b.append_leaf(10);
             b.append_leaf(11);
-            b.range_add(0, 2, 5);
+            b.range_add(0..2, 5);
             b.publish().unwrap()
         };
         let w0 = publish_leaves(&stores, 1, None, 20, 21);
@@ -444,7 +444,7 @@ mod tests {
             for value in 100..112u64 {
                 b.append_leaf(value);
             }
-            b.range_add(0, 16, 7);
+            b.range_add(0..16, 7);
             b.publish().unwrap()
         };
         let mut expected: Vec<LeafScore<u64, i64>> = (0..4u64).map(|value| LeafScore { value, score: 7 }).collect();
@@ -467,7 +467,7 @@ mod tests {
             let mut b = begin_fresh(&stores, 0, Some(v0));
             b.append_leaf(6);
             b.append_leaf(7);
-            b.range_add(0, 8, 5);
+            b.range_add(0..8, 5);
             b.publish().unwrap()
         };
         // v2: root growth to height 4, two more leaves, another root-wide addition.
@@ -475,7 +475,7 @@ mod tests {
             let mut b = begin_fresh(&stores, 0, Some(v1));
             b.append_leaf(8);
             b.append_leaf(9);
-            b.range_add(0, 10, 3);
+            b.range_add(0..10, 3);
             b.publish().unwrap()
         };
         let v0_scores = leaf_scores(&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]);
@@ -508,7 +508,7 @@ mod tests {
         let v3 = {
             let mut b = begin_fresh(&stores, 0, Some(v1));
             b.append_leaf(10);
-            b.range_add(0, 9, 1);
+            b.range_add(0..9, 1);
             b.publish().unwrap()
         };
         let mut v3_scores = leaf_scores(&[(0, 6), (1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6), (7, 6)]);
@@ -530,14 +530,14 @@ mod tests {
             for value in 0..8u64 {
                 b.append_leaf(value);
             }
-            b.range_add(0, 8, 3);
+            b.range_add(0..8, 3);
             b.publish().unwrap()
         }
         /// An append through the evicted anchor, a range addition and hole repair.
         fn build_v1<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: Option<u64>) -> u64 {
             let mut b = begin_fresh(store, k, anchor);
             b.append_leaf(8);
-            b.range_add(0, 9, 2);
+            b.range_add(0..9, 2);
             b.correct_holes(&[0, 3], 1);
             b.publish().unwrap()
         }
@@ -578,7 +578,7 @@ mod tests {
             let mut b = begin_fresh(&stores, 1, None);
             b.append_leaf(20);
             b.append_leaf(21);
-            b.range_add(0, 2, 4);
+            b.range_add(0..2, 4);
             b.publish().unwrap()
         };
         // k0 churns: six publishes, each writing enough records to evict k1's.
@@ -588,7 +588,7 @@ mod tests {
             let version = {
                 let mut b = begin_fresh(&stores, 0, anchor);
                 b.append_leaf(100 + step);
-                b.range_add(0, 1 + step, 1);
+                b.range_add(0..1 + step, 1);
                 b.publish().unwrap()
             };
             anchor = Some(version);
@@ -663,8 +663,8 @@ mod tests {
                             let a = rng.below(leaves + 1);
                             let span = rng.below(leaves + 1 - a);
                             let delta = (rng.below(11) as i64) - 5;
-                            b.range_add(a, a + span, delta);
-                            oracle_builder.range_add(a, a + span, delta);
+                            b.range_add(a..a + span, delta);
+                            oracle_builder.range_add(a..a + span, delta);
                         }
                         2 if leaves > 0 => {
                             let count = rng.below(4);
@@ -759,7 +759,7 @@ mod tests {
         fn extend(store: &impl UmcTreeStore<u64, i64>, version: u64) -> u64 {
             let mut b = begin_fresh(store, 2, Some(version));
             b.append_leaf(3);
-            b.range_add(0, 1, 1);
+            b.range_add(0..1, 1);
             b.publish().unwrap()
         }
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
