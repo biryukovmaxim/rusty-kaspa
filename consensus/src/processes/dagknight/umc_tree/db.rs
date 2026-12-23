@@ -61,12 +61,12 @@ impl<T, S> DbUmcTreeStore<T, S> {
     /// Put the marker of `version` into `batch`: the batch that carries it
     /// makes the id durable.
     pub(crate) fn stage_id_marker_write(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
-        self.anchors.mark_into(&mut BatchDbWriter::new(batch), version)
+        self.anchors.stage_id_marker_write(&mut BatchDbWriter::new(batch), version)
     }
 
     /// Delete the marker of `version` into `batch`; an already-absent marker is a no-op.
     pub(crate) fn stage_id_marker_delete(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
-        self.anchors.delete_marker_into(&mut BatchDbWriter::new(batch), version)
+        self.anchors.stage_id_marker_delete(&mut BatchDbWriter::new(batch), version)
     }
 
     /// Commit `batch`, whoever built it.
@@ -140,7 +140,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
         }
         let version = self.anchors.reserve()?;
         let mut batch = WriteBatch::default();
-        self.anchors.register_into(&mut BatchDbWriter::new(&mut batch), &key, version)?;
+        self.anchors.stage_registration(&mut BatchDbWriter::new(&mut batch), &key, version)?;
         self.db.write(batch)?;
         self.anchors.write_through(&key, version);
         Ok(version)
@@ -150,7 +150,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
     fn allocate_version_id(&self) -> StoreResult<u64> {
         let version = self.anchors.reserve()?;
         let mut batch = WriteBatch::default();
-        self.anchors.mark_into(&mut BatchDbWriter::new(&mut batch), version)?;
+        self.anchors.stage_id_marker_write(&mut BatchDbWriter::new(&mut batch), version)?;
         self.db.write(batch)?;
         Ok(version)
     }
