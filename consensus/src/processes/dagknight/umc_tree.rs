@@ -18,6 +18,10 @@
 //!
 //! The levels are generic over the leaf value `T` and the score arithmetic
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
+//!
+//! Read the voting behavior in `apply_events.rs`, the working-tree operations in
+//! [SegmentTree], or the storage contract in [UmcTreeStore]. [UmcTree]
+//! implements the working tree using the storage contract.
 
 mod api;
 mod apply_events;

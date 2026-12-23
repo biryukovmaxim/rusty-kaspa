@@ -1,23 +1,11 @@
-//! Bounded-memory UMC tree store with transparent DB fallback: the production
-//! singleton across all k.
+//! Cached access to committed UMC trees and saved votes.
 //!
-//! A concrete struct (like `SmtStores`) shared as `Arc<CachedUmcTreeStore>`: the db
-//! level is safe for concurrent use on its own, and the two bounded caches sit
-//! behind one interior lock.
+//! Node and version metadata reads use the cache first, then the database.
+//! A version enters the cache only after its database batch commits.
 //!
-//! The caches are filled by publishes only, never by reads, so a cached record
-//! is always a committed one. Keys sort by version first and eviction drops the
-//! lowest versions, whatever their k or coordinate; a miss is answered by the
-//! database, so eviction only costs a read.
-//!
-//! The open builder's working buffer never enters the store, so eviction
-//! cannot expose a partial state. Anchor entries live in a `VersionMap`
-//! shared with the coloring store; a read refills that map's own cache.
-//!
-//! UMC vote states publish unanchored. Each carries its own id marker
-//! and an existence key under its zone root, so the zone prune finds every
-//! state the zone ever published by enumerating those keys; a superseded run
-//! leaves with the zone exactly like the current one does.
+//! Saved votes commit the tree version, its ID marker, and the vote index in
+//! one batch. Pruning stages deletions in the caller's batch. The caller
+//! invalidates cached versions after that batch commits.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -138,15 +126,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
         Ok(states)
     }
 
-    /// Cache the node records and metadata after their batch commits.
-    fn cache_committed_version(&self, k: KType, version: &PublishedVersion<T, S>) {
-        let mut caches = self.caches.lock();
-        for (coordinate, record) in &version.records {
-            caches.nodes.insert(NodeKey::new(self.db.node_prefix, version.version, k, coordinate.h, coordinate.j), record.clone());
-        }
-        caches.versions.insert(VersionKey::new(self.db.version_prefix, version.version, k), version.metadata.clone());
-    }
-
     /// Stage deletion of node records and metadata for the pruned registrations. Records are deleted outright, not reference-counted: prune
     /// only states no surviving state extends. Nothing becomes visible until
     /// the caller's batch commits; call [`Self::forget_versions`] afterwards.
@@ -172,6 +151,15 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
         // over-invalidation is safe, and per-key removal would need to
         // reconstruct key objects the prune scan already discarded.
         self.db.anchors.clear_entry_cache();
+    }
+
+    /// Cache the node records and metadata after their batch commits.
+    fn cache_committed_version(&self, k: KType, version: &PublishedVersion<T, S>) {
+        let mut caches = self.caches.lock();
+        for (coordinate, record) in &version.records {
+            caches.nodes.insert(NodeKey::new(self.db.node_prefix, version.version, k, coordinate.h, coordinate.j), record.clone());
+        }
+        caches.versions.insert(VersionKey::new(self.db.version_prefix, version.version, k), version.metadata.clone());
     }
 }
 
