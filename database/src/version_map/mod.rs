@@ -90,22 +90,6 @@ where
         Ok(Some(version))
     }
 
-    /// Put the registration of `key` at the caller-supplied `version` and its
-    /// id marker into `writer`. Nothing is visible until that batch commits,
-    /// and the entry cache is not touched here: a registration enters the cache
-    /// through its first read. The marker rides the same batch as the entry, so
-    /// a crash cannot strand an entry without its marker, and markers being additive,
-    /// no commit order regresses the markers a later map instance catches up from.
-    pub fn stage_registration(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
-        self.stage_entry_write(writer, key, version)?;
-        self.stage_id_marker_write(writer, version)
-    }
-
-    /// Put the entry of `key` at `version` into `writer`; nothing is visible until those writes commit.
-    fn stage_entry_write(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
-        writer.put(DbKey::new(&[self.namespaces.entries], key.as_ref()), version.to_be_bytes()).map_err(StoreError::DbError)
-    }
-
     /// Reserve the next id: initialize the counter from the durable markers on
     /// first use (the largest marked id plus one; an empty namespace counts
     /// from zero) and increment the shared in-memory counter. A reserved id whose batch never commits has neither marker nor
@@ -120,42 +104,15 @@ where
         Ok(self.next_version_id.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Put the marker of `version` (an empty value) into `writer`, for an id no
-    /// key is registered under: the batch that carries the marker makes the id durable.
-    pub fn stage_id_marker_write(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
-        writer.put(self.marker_key(version), [0u8; 0]).map_err(StoreError::DbError)
-    }
-
-    /// Delete the id marker of `version` into `writer`, for an id whose state
-    /// a reclaim removed; an already-absent marker is a no-op.
-    pub fn stage_id_marker_delete(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
-        writer.delete(self.marker_key(version)).map_err(StoreError::DbError)
-    }
-
-    /// Largest id marked in the counter namespace: a backward seek from the
-    /// top of the `counter | id (u64 BE)` key range, or `None` while no id is
-    /// marked.
-    fn highest_marked_id(&self) -> StoreResult<Option<u64>> {
-        let mut seek = Vec::with_capacity(9);
-        seek.push(self.namespaces.counter);
-        seek.extend_from_slice(&u64::MAX.to_be_bytes());
-        let mut iter = self.db.raw_iterator();
-        iter.seek_for_prev(seek);
-        if !iter.valid() {
-            iter.status().map_err(StoreError::DbError)?;
-            return Ok(None);
-        }
-        let Some(key_bytes) = iter.key() else { return Ok(None) };
-        if key_bytes.first() != Some(&self.namespaces.counter) || key_bytes.len() != 9 {
-            return Ok(None);
-        }
-        let id = u64::from_be_bytes(key_bytes[1..9].try_into().expect("nine-byte marker key"));
-        Ok(Some(id))
-    }
-
-    /// Key of the id marker `counter | version (u64 BE)`.
-    fn marker_key(&self, version: u64) -> DbKey {
-        DbKey::new(&[self.namespaces.counter], version.to_be_bytes())
+    /// Put the registration of `key` at the caller-supplied `version` and its
+    /// id marker into `writer`. Nothing is visible until that batch commits,
+    /// and the entry cache is not touched here: a registration enters the cache
+    /// through its first read. The marker rides the same batch as the entry, so
+    /// a crash cannot strand an entry without its marker, and markers being additive,
+    /// no commit order regresses the markers a later map instance catches up from.
+    pub fn stage_registration(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
+        self.stage_entry_write(writer, key, version)?;
+        self.stage_id_marker_write(writer, version)
     }
 
     /// Stage deletion of registrations matching `key_prefix` and their ID markers.
@@ -195,6 +152,23 @@ where
         self.cache.remove_all();
     }
 
+    /// Put the marker of `version` (an empty value) into `writer`, for an id no
+    /// key is registered under: the batch that carries the marker makes the id durable.
+    pub fn stage_id_marker_write(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        writer.put(self.marker_key(version), [0u8; 0]).map_err(StoreError::DbError)
+    }
+
+    /// Delete the id marker of `version` into `writer`, for an id whose state
+    /// a reclaim removed; an already-absent marker is a no-op.
+    pub fn stage_id_marker_delete(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        writer.delete(self.marker_key(version)).map_err(StoreError::DbError)
+    }
+
+    /// Put the entry of `key` at `version` into `writer`; nothing is visible until those writes commit.
+    fn stage_entry_write(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
+        writer.put(DbKey::new(&[self.namespaces.entries], key.as_ref()), version.to_be_bytes()).map_err(StoreError::DbError)
+    }
+
     /// Take the registration of `key` at `version` into the cache. Call it only
     /// after the batch that put the entry committed: a cached registration that
     /// was never committed would resolve a version that does not exist.
@@ -210,6 +184,32 @@ where
     #[cfg(any(test, feature = "test-util"))]
     pub fn is_cached(&self, key: &K) -> bool {
         self.cache.contains_key(key)
+    }
+
+    /// Largest id marked in the counter namespace: a backward seek from the
+    /// top of the `counter | id (u64 BE)` key range, or `None` while no id is
+    /// marked.
+    fn highest_marked_id(&self) -> StoreResult<Option<u64>> {
+        let mut seek = Vec::with_capacity(9);
+        seek.push(self.namespaces.counter);
+        seek.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut iter = self.db.raw_iterator();
+        iter.seek_for_prev(seek);
+        if !iter.valid() {
+            iter.status().map_err(StoreError::DbError)?;
+            return Ok(None);
+        }
+        let Some(key_bytes) = iter.key() else { return Ok(None) };
+        if key_bytes.first() != Some(&self.namespaces.counter) || key_bytes.len() != 9 {
+            return Ok(None);
+        }
+        let id = u64::from_be_bytes(key_bytes[1..9].try_into().expect("nine-byte marker key"));
+        Ok(Some(id))
+    }
+
+    /// Key of the id marker `counter | version (u64 BE)`.
+    fn marker_key(&self, version: u64) -> DbKey {
+        DbKey::new(&[self.namespaces.counter], version.to_be_bytes())
     }
 }
 
