@@ -74,7 +74,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 }
 
 /// What a vote's run builds on, and the arrivals it still has to apply.
-struct SpeculativeResume {
+struct VoteResume {
     /// Published state the run extends: the side's previous run, or the
     /// selected parent's committed state when there is nothing to extend.
     extends: u64,
@@ -113,7 +113,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events
     }
 
-    /// Resolve the vote over `events`: build on what [`Self::speculative_resume`]
+    /// Resolve the vote over `events`: build on what [`Self::plan_vote_resume`]
     /// picks, apply the arrivals still missing and publish the result as the
     /// side's speculative state whatever the deficit says. A pure repeat of the
     /// previous vote is answered from the published state. Returns the
@@ -134,7 +134,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             .expect("the virtual selected parent is a colored chain block, so it is registered");
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let side = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
-        let resume = self.speculative_resume(tree, &side, sp, events, committed);
+        let resume = self.plan_vote_resume(tree, &side, sp, events, committed);
 
         if resume.run.is_empty() {
             // A pure repeat of the previous vote: the published state answers.
@@ -156,17 +156,17 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     /// What this vote's run builds on: the side's previous run when it can be
     /// extended (the module doc states the conditions), otherwise the selected
     /// parent's committed state with the whole run.
-    fn speculative_resume(
+    fn plan_vote_resume(
         &self,
         tree: &UmcTreeStores<Hash, SignedWork>,
         side: &SpeculativeKey,
         sp: Hash,
         events: &[Arrival<Hash, SignedWork>],
         committed: u64,
-    ) -> SpeculativeResume {
+    ) -> VoteResume {
         let previous = tree.speculative_entry(side).expect("speculative entry read failed");
         let Some(entry) = previous else {
-            return SpeculativeResume { extends: committed, run: events.to_vec() };
+            return VoteResume { extends: committed, run: events.to_vec() };
         };
         // An arrival counts as applied only with the color the previous run gave
         // its block: a new block can turn a mergeset block red.
@@ -181,8 +181,8 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             .iter()
             .all(|fresh| entry.events.iter().all(|old| !self.reachability_service.is_dag_ancestor_of(fresh.block, old.block)));
         if entry.sp != sp || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) || !keeps_order {
-            return SpeculativeResume { extends: committed, run: events.to_vec() };
+            return VoteResume { extends: committed, run: events.to_vec() };
         }
-        SpeculativeResume { extends: entry.id, run }
+        VoteResume { extends: entry.id, run }
     }
 }
