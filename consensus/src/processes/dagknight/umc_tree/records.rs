@@ -25,7 +25,7 @@ impl<T> Score for T where T: Copy + Ord + Zero + Neg<Output = Self> {}
 
 /// Tree coordinate: level `h` and position `j`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct NodeCoord {
+pub struct NodeCoordinate {
     /// Level above the leaves; `h == 0` is a leaf.
     pub h: u16,
     /// Position within the level; a node covers the leaf range `[j << h, (j+1) << h)`.
@@ -409,6 +409,12 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<VersionMetadata, String> {
 #[inline]
 pub(crate) fn bounds(r: NodeRef) -> (u64, u64) {
     (r.j << r.h, (r.j + 1) << r.h)
+}
+
+/// First leaf index in the right half of an internal node.
+#[inline]
+pub(super) fn split_index(height: u16, position: u64) -> u64 {
+    (2 * position + 1) << (height - 1)
 }
 
 /// Child of an internal `parent` on `side` (0 = left, 1 = right), or `None` when absent.

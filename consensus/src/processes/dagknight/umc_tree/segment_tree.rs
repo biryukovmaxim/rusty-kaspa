@@ -1,9 +1,12 @@
-﻿use super::records::Score;
+use super::records::Score;
 
 /// Operations on the working segment tree used by the UMC voter.
 pub trait SegmentTree<T, S: Score> {
     /// Append a leaf at the next index with a score of zero.
     fn append_leaf(&mut self, value: T);
+
+    /// Return the number of populated leaves.
+    fn leaf_count(&self) -> u64;
 
     /// Return the minimum leaf score, or None when the tree is empty.
     fn minimum_score(&self) -> Option<S>;

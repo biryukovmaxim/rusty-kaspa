@@ -13,14 +13,14 @@
 //! * memory: an exact, unbounded store for tests, keyed as the database level;
 //! * database ([`DbUmcTreeStore`]): rocksdb via the kaspa-database Stores API, fixed-layout zerocopy wire values;
 //! * facade ([`UmcTreeStores`]): bounded caches with transparent DB fallback,
-//!   the production singleton across all k, which also keeps the speculative
-//!   vote states ([`SpeculativeEntry`]).
+//!   the production singleton across all k, which also keeps the saved
+//!   vote states ([`UmcVoteState`]).
 //!
 //! The levels are generic over the leaf value `T` and the score arithmetic
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
 
 mod api;
-mod builder;
+mod apply_events;
 mod cache;
 mod db;
 mod keys;
@@ -28,21 +28,23 @@ mod keys;
 mod mem;
 mod records;
 mod segment_tree;
-mod speculative;
 mod stores;
+mod tree;
+mod umc_votes;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-pub use builder::{AncestryProbe, Arrival, DeltaOutcome, OpenTree, TreeBuilder};
+pub use apply_events::{Arrival, VoteOutcome};
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, VersionKey};
 #[cfg(test)]
 pub use mem::MemoryUmcTreeStore;
 #[cfg(test)]
 pub use records::collect_scores;
-pub use records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
+pub use records::{LeafScore, NodeCoordinate, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
 pub use segment_tree::SegmentTree;
-pub use speculative::{SpeculativeEntry, SpeculativeKey};
 pub use stores::{Capacities, UmcTreeStores};
+pub use tree::{AncestryProbe, TreeVersionIds, UmcTree};
+pub use umc_votes::{LatestVoteKey, UmcVoteState};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the
 /// key built from them, a one-leaf state published under a registered key, and
@@ -58,7 +60,7 @@ pub(crate) mod test_support {
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
 
-    use super::{Capacities, OpenTree, SegmentTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
+    use super::{Capacities, SegmentTree, TreeVersionIds, UmcTree, UmcTreeStore, UmcTreeStores};
     use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, DbConflictZoneColoringStore};
     use crate::processes::dagknight::umc_voting::SignedWork;
 
@@ -81,8 +83,8 @@ pub(crate) mod test_support {
     /// writes for a tree's first leaf (of value `0`) under `anchor`: register
     /// the key and publish at its id; returns that id.
     pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
-        let publishes_at = store.register_version(anchor)?;
-        let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
+        let output_version = store.register_version(anchor)?;
+        let mut builder = UmcTree::open(store, k, TreeVersionIds { inherited_version: None, output_version });
         builder.append_leaf(0);
         builder.publish()
     }

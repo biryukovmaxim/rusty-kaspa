@@ -1,0 +1,95 @@
+//! Opens and publishes working trees and handles copy-on-write record access.
+
+use std::collections::HashMap;
+
+use kaspa_consensus_core::KType;
+use kaspa_database::prelude::StoreResult;
+
+use super::UmcTree;
+use crate::processes::dagknight::umc_tree::{
+    NodeCoordinate, NodeRecord, NodeRef, PublishedVersion, Score, UmcTreeStore, VersionMetadata,
+};
+
+/// The version a UMC tree reads from and the version it writes.
+pub struct TreeVersionIds {
+    /// Existing version to inherit, or None to start with an empty tree.
+    pub inherited_version: Option<u64>,
+    /// Version ID to assign to this tree's new records.
+    pub output_version: u64,
+}
+
+impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, St> {
+    /// Open a builder over `store` in partition `k`: from scratch, or
+    /// extending the published state named by `versions.inherited_version`, publishing at
+    /// `versions.output_version`.
+    ///
+    /// Panics when `versions.inherited_version` names no published state of partition `k`
+    /// (the builder expects anchor metadata to exist) or when the backing store
+    /// read fails.
+    pub(crate) fn open(store: &'a St, k: KType, versions: TreeVersionIds) -> Self {
+        let metadata = versions
+            .inherited_version
+            .map(|version| store.metadata(k, version).expect("anchor metadata read failed").expect("unknown anchor version"));
+        let (root_height, blue_count, root) = match &metadata {
+            None => (0, 0, None),
+            Some(m) => (m.root_height, m.blue_count, m.root_version.map(|v| NodeRef { version: v, h: m.root_height, j: 0 })),
+        };
+        UmcTree {
+            store,
+            k,
+            version: versions.output_version,
+            anchor_version: versions.inherited_version,
+            buffer: HashMap::new(),
+            root,
+            root_height,
+            blue_count,
+        }
+    }
+
+    /// Freeze the buffered records into the version to publish and close the
+    /// builder. The caller publishes the result at the id passed at `open`.
+    pub fn into_published_version(mut self) -> PublishedVersion<T, S> {
+        let metadata = VersionMetadata {
+            anchor_version: self.anchor_version,
+            root_version: self.root.map(|r| r.version),
+            root_height: self.root_height,
+            blue_count: self.blue_count,
+        };
+        PublishedVersion { version: self.version, metadata, records: std::mem::take(&mut self.buffer) }
+    }
+
+    /// Publish the buffered records, close the builder, and return the version id,
+    /// the one passed at `open`. Fails with `KeyAlreadyExists` when that id
+    /// already names a published state of this `k`; no new state is exposed
+    /// either way.
+    pub fn publish(self) -> StoreResult<u64> {
+        let k = self.k;
+        self.store.commit_version(k, self.into_published_version())
+    }
+
+    /// Record at `r`, owned: buffered ones clone out, published ones come from
+    /// the store. Panics on a missing record (an internal invariant).
+    pub(super) fn load(&self, r: NodeRef) -> NodeRecord<T, S> {
+        if r.version == self.version {
+            self.buffer.get(&NodeCoordinate { h: r.h, j: r.j }).expect("buffered record").clone()
+        } else {
+            self.store.get_node(self.k, r).expect("published record read failed").expect("published record")
+        }
+    }
+
+    /// Copy-on-write edit: clone the record into the working buffer, apply `f`, return the fresh ref.
+    pub(super) fn edit(&mut self, r: NodeRef, f: impl FnOnce(&mut NodeRecord<T, S>)) -> NodeRef {
+        let mut record = self.load(r);
+        f(&mut record);
+        self.buffer.insert(NodeCoordinate { h: r.h, j: r.j }, record);
+        NodeRef { version: self.version, h: r.h, j: r.j }
+    }
+
+    /// Buffer a fresh record at a coordinate absent from the working tree.
+    pub(super) fn create(&mut self, h: u16, j: u64, record: NodeRecord<T, S>) -> NodeRef {
+        debug_assert!(!self.buffer.contains_key(&NodeCoordinate { h, j }), "coordinate already created");
+        let r = NodeRef { version: self.version, h, j };
+        self.buffer.insert(NodeCoordinate { h, j }, record);
+        r
+    }
+}

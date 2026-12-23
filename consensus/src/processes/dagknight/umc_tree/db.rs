@@ -60,12 +60,12 @@ impl<T, S> DbUmcTreeStore<T, S> {
 
     /// Put the marker of `version` into `batch`: the batch that carries it
     /// makes the id durable.
-    pub(crate) fn mark_id_into(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
+    pub(crate) fn stage_id_marker_write(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
         self.anchors.mark_into(&mut BatchDbWriter::new(batch), version)
     }
 
     /// Delete the marker of `version` into `batch`; an already-absent marker is a no-op.
-    pub(crate) fn delete_marker_into(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
+    pub(crate) fn stage_id_marker_delete(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
         self.anchors.delete_marker_into(&mut BatchDbWriter::new(batch), version)
     }
 
@@ -76,26 +76,26 @@ impl<T, S> DbUmcTreeStore<T, S> {
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
-    /// Put the node records and the metadata of `publish` into `batch`; the
-    /// caller commits it. An id that already names a published state of this
-    /// `k` is `KeyAlreadyExists` with nothing written.
-    pub(crate) fn write_publish(&self, batch: &mut WriteBatch, k: KType, publish: &PublishedVersion<T, S>) -> StoreResult<()> {
-        if self.metadata(k, publish.version)?.is_some() {
-            return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", publish.version)));
+    /// Add the tree version's node records and metadata to `batch`. The
+    /// caller commits the batch. A duplicate version ID in this partition
+    /// returns `KeyAlreadyExists` without adding writes.
+    pub(crate) fn stage_version_write(&self, batch: &mut WriteBatch, k: KType, version: &PublishedVersion<T, S>) -> StoreResult<()> {
+        if self.metadata(k, version.version)?.is_some() {
+            return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", version.version)));
         }
         let mut writer = BatchDbWriter::new(batch);
-        for (coord, record) in publish.records.iter() {
-            let key = NodeKey::new(self.node_prefix, publish.version, k, coord.h, coord.j);
+        for (coord, record) in version.records.iter() {
+            let key = NodeKey::new(self.node_prefix, version.version, k, coord.h, coord.j);
             writer.put(key, encode_node(record).as_bytes()).map_err(StoreError::DbError)?;
         }
-        let vkey = VersionKey::new(self.version_prefix, publish.version, k);
-        writer.put(vkey, encode_metadata(&publish.metadata).as_bytes()).map_err(StoreError::DbError)?;
+        let vkey = VersionKey::new(self.version_prefix, version.version, k);
+        writer.put(vkey, encode_metadata(&version.metadata).as_bytes()).map_err(StoreError::DbError)?;
         Ok(())
     }
 
-    /// Delete the records and the metadata of `version` from `batch`. The
-    /// version's records are one key range, so they leave as one range delete.
-    pub(crate) fn prune_version_into(&self, batch: &mut WriteBatch, k: KType, version: u64) -> StoreResult<()> {
+    /// Stage deletion of the version's node records and metadata in `batch`.
+    /// The node records occupy one key range.
+    pub(crate) fn stage_version_delete(&self, batch: &mut WriteBatch, k: KType, version: u64) -> StoreResult<()> {
         debug_assert!(version < u64::MAX, "the exclusive range end must not wrap");
         let first = NodeKey::new(self.node_prefix, version, 0, 0, 0);
         let end = NodeKey::new(self.node_prefix, version + 1, 0, 0, 0);
@@ -105,8 +105,8 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for DbUmcTreeStore<T, S> {
-    fn resolve_anchor(&self, anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
-        self.anchors.get(anchor)
+    fn version_id_for_anchor(&self, anchor_key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
+        self.anchors.get(anchor_key)
     }
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
@@ -147,7 +147,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
     }
 
     #[cfg(test)]
-    fn allocate(&self) -> StoreResult<u64> {
+    fn allocate_version_id(&self) -> StoreResult<u64> {
         let version = self.anchors.reserve()?;
         let mut batch = WriteBatch::default();
         self.anchors.mark_into(&mut BatchDbWriter::new(&mut batch), version)?;
@@ -155,11 +155,11 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
         Ok(version)
     }
 
-    fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
+    fn commit_version(&self, k: KType, version: PublishedVersion<T, S>) -> StoreResult<u64> {
         let mut batch = WriteBatch::default();
-        self.write_publish(&mut batch, k, &publish)?;
+        self.stage_version_write(&mut batch, k, &version)?;
         self.db.write(batch)?;
-        Ok(publish.version)
+        Ok(version.version)
     }
 }
 
@@ -172,10 +172,10 @@ mod tests {
     use kaspa_database::prelude::{ConnBuilder, DbKey, VersionNamespaces};
     use kaspa_database::registry::DatabaseStorePrefixes;
 
-    use super::super::builder::{OpenTree, TreeBuilder};
-    use super::super::records::{LeafScore, NodeCoord};
     use super::super::SegmentTree;
+    use super::super::records::{LeafScore, NodeCoordinate};
     use super::super::test_support::{AnchorInput, anchor_key};
+    use super::super::tree::{TreeVersionIds, UmcTree};
 
     type Store = DbUmcTreeStore<u64, i64>;
 
@@ -194,9 +194,9 @@ mod tests {
     /// self-referencing records at `version`.
     fn sample_version(version: u64, value: u64) -> PublishedVersion<u64, i64> {
         let mut records = HashMap::new();
-        records.insert(NodeCoord { h: 0, j: 0 }, NodeRecord::Leaf { minimum: 4, value });
+        records.insert(NodeCoordinate { h: 0, j: 0 }, NodeRecord::Leaf { minimum: 4, value });
         records.insert(
-            NodeCoord { h: 1, j: 0 },
+            NodeCoordinate { h: 1, j: 0 },
             NodeRecord::Internal {
                 minimum: Some(4),
                 pending_addition: -2,
@@ -221,9 +221,9 @@ mod tests {
     #[test]
     fn put_get_roundtrip() {
         let (_lt, store) = make_store();
-        let version = store.allocate().unwrap();
+        let version = store.allocate_version_id().unwrap();
         assert_eq!(version, 0, "the first allocation takes the first id");
-        assert_eq!(store.publish(0, sample_version(version, 42)).unwrap(), version);
+        assert_eq!(store.commit_version(0, sample_version(version, 42)).unwrap(), version);
 
         let node = NodeRef { version, h: 0, j: 0 };
         assert!(matches!(store.get_node(0, node).unwrap(), Some(NodeRecord::Leaf { minimum: 4, value: 42 })));
@@ -240,10 +240,10 @@ mod tests {
     #[test]
     fn older_versions_stay_readable() {
         let (_lt, store) = make_store();
-        let first = store.allocate().unwrap();
-        store.publish(0, sample_version(first, 10)).unwrap();
-        let second = store.allocate().unwrap();
-        store.publish(0, sample_version(second, 11)).unwrap();
+        let first = store.allocate_version_id().unwrap();
+        store.commit_version(0, sample_version(first, 10)).unwrap();
+        let second = store.allocate_version_id().unwrap();
+        store.commit_version(0, sample_version(second, 11)).unwrap();
         assert_eq!(second, first + 1, "allocations take consecutive ids off the shared space");
 
         assert!(matches!(
@@ -262,10 +262,10 @@ mod tests {
     #[test]
     fn per_k_isolation() {
         let (_lt, store) = make_store();
-        let v0 = store.allocate().unwrap();
-        store.publish(0, sample_version(v0, 100)).unwrap();
-        let v1 = store.allocate().unwrap();
-        store.publish(1, sample_version(v1, 200)).unwrap();
+        let v0 = store.allocate_version_id().unwrap();
+        store.commit_version(0, sample_version(v0, 100)).unwrap();
+        let v1 = store.allocate_version_id().unwrap();
+        store.commit_version(1, sample_version(v1, 200)).unwrap();
 
         let r0 = store.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().unwrap();
         let r1 = store.get_node(1, NodeRef { version: v1, h: 0, j: 0 }).unwrap().unwrap();
@@ -287,9 +287,9 @@ mod tests {
         for pov in 0..5u64 {
             store.register_version(anchor_key(AnchorInput { root: 1, pov, k: 0 })).unwrap();
         }
-        let version = store.allocate().unwrap();
+        let version = store.allocate_version_id().unwrap();
         assert_eq!(version, 5);
-        assert_eq!(store.publish(0, sample_version(version, 1)).unwrap(), version);
+        assert_eq!(store.commit_version(0, sample_version(version, 1)).unwrap(), version);
 
         let counter: u8 = DatabaseStorePrefixes::DagKnightConflictZoneCounter.into();
         for id in 0..=5u64 {
@@ -313,8 +313,8 @@ mod tests {
     #[test]
     fn decode_error_carries_key_context() {
         let (_lt, store) = make_store();
-        let version = store.allocate().unwrap();
-        store.publish(0, sample_version(version, 42)).unwrap();
+        let version = store.allocate_version_id().unwrap();
+        store.commit_version(0, sample_version(version, 42)).unwrap();
         // Corrupt the leaf record value of (k 0, h 0, j 0, version 0) with an
         // invalid kind byte.
         let prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
@@ -329,7 +329,7 @@ mod tests {
     }
 
     /// A state publishes under the id its registration reserved: the metadata
-    /// lives at `(k, id)`, `resolve_anchor` agrees, and a second publication at
+    /// lives at `(k, id)`, `version_id_for_anchor` agrees, and a second publication at
     /// the id is refused with nothing written. Neither a publish nor its
     /// rejection advances an id.
     #[test]
@@ -339,8 +339,8 @@ mod tests {
         let store = Store::new(db.clone(), version_map(db, 0));
         let id = store.register_version(key.clone()).unwrap();
         assert_eq!(id, 0);
-        assert_eq!(store.publish(0, sample_version(id, 42)).unwrap(), id);
-        assert_eq!(store.resolve_anchor(&key).unwrap(), Some(id));
+        assert_eq!(store.commit_version(0, sample_version(id, 42)).unwrap(), id);
+        assert_eq!(store.version_id_for_anchor(&key).unwrap(), Some(id));
         assert_eq!(store.metadata(0, id).unwrap().map(|m| m.blue_count), Some(1));
         assert_eq!(store.scores(0, id).unwrap(), leaf_scores(&[(42, 2)]), "the key resolves to the state published at its id");
         assert_eq!(
@@ -350,7 +350,7 @@ mod tests {
         );
 
         // The store's edge guard: a second state at the same id is refused.
-        let error = store.publish(0, sample_version(id, 43)).unwrap_err();
+        let error = store.commit_version(0, sample_version(id, 43)).unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
         assert_eq!(store.scores(0, id).unwrap(), leaf_scores(&[(42, 2)]), "a rejected publish overwrites nothing");
         assert_eq!(
@@ -371,7 +371,7 @@ mod tests {
         let prefix: u8 = DatabaseStorePrefixes::DagKnightConflictZoneVersions.into();
         db.put(DbKey::new(&[prefix], key.as_ref()), [0u8; 7].as_slice()).unwrap();
         // A fresh store bypasses the registering instance's cache.
-        let error = Store::new(db.clone(), version_map(db, 0)).resolve_anchor(&key).unwrap_err();
+        let error = Store::new(db.clone(), version_map(db, 0)).version_id_for_anchor(&key).unwrap_err();
         assert!(matches!(error, StoreError::DataInconsistency(ref message) if message.contains("8 big-endian bytes")));
     }
 
@@ -409,7 +409,7 @@ mod tests {
 
     /// Publish four leaves at `version`, extending `extends`.
     fn publish_four_leaves(store: &Store, extends: Option<u64>, version: u64) {
-        let mut b = TreeBuilder::begin(store, 0, OpenTree { extends, publishes_at: version });
+        let mut b = UmcTree::open(store, 0, TreeVersionIds { inherited_version: extends, output_version: version });
         for value in 10..14u64 {
             b.append_leaf(value);
         }
@@ -431,7 +431,7 @@ mod tests {
         publish_four_leaves(&store, None, id_older);
         // The newer state rewrites every inherited record (its hole correction
         // touches all four leaves), so it owns its whole tree.
-        let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(id_older), publishes_at: id_newer });
+        let mut b = UmcTree::open(&store, 0, TreeVersionIds { inherited_version: Some(id_older), output_version: id_newer });
         b.append_leaf(14);
         b.correct_holes(&[0, 1, 2, 3, 4], 1);
         b.publish().unwrap();
@@ -442,7 +442,7 @@ mod tests {
         let before = tree_counts(&db);
 
         let mut batch = WriteBatch::default();
-        store.prune_version_into(&mut batch, 0, id_older).unwrap();
+        store.stage_version_delete(&mut batch, 0, id_older).unwrap();
         assert_eq!(tree_counts(&db), before, "nothing is deleted before the batch commits");
         db.write(batch).unwrap();
 
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(fresh.scores(0, id_newer).unwrap(), leaf_scores(&[(10, 1), (11, 1), (12, 1), (13, 1), (14, 1)]));
         assert_eq!(fresh.minimum_score(0, id_newer).unwrap(), Some(1));
         assert!(fresh.metadata(0, id_older).unwrap().is_none(), "the older state's metadata is gone");
-        assert_eq!(fresh.resolve_anchor(&key_older).unwrap(), Some(id_older), "the prune touches no registration");
+        assert_eq!(fresh.version_id_for_anchor(&key_older).unwrap(), Some(id_older), "the prune touches no registration");
     }
 
     /// A version belongs to one partition: pruning it in its own k deletes its
@@ -463,14 +463,14 @@ mod tests {
     fn prune_version_spares_another_k() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let store = Store::new(db.clone(), version_map(db.clone(), 0));
-        let v0 = store.allocate().unwrap();
-        store.publish(0, sample_version(v0, 100)).unwrap();
-        let v1 = store.allocate().unwrap();
-        store.publish(1, sample_version(v1, 200)).unwrap();
+        let v0 = store.allocate_version_id().unwrap();
+        store.commit_version(0, sample_version(v0, 100)).unwrap();
+        let v1 = store.allocate_version_id().unwrap();
+        store.commit_version(1, sample_version(v1, 200)).unwrap();
         let before = tree_counts(&db);
 
         let mut batch = WriteBatch::default();
-        store.prune_version_into(&mut batch, 0, v0).unwrap();
+        store.stage_version_delete(&mut batch, 0, v0).unwrap();
         db.write(batch).unwrap();
 
         assert_eq!(tree_counts(&db), (before.0 - 2, before.1 - 1), "k 0's two records and its metadata left");
@@ -491,10 +491,10 @@ mod tests {
         assert_eq!(tree_counts(&db), (0, 0));
 
         let mut batch = WriteBatch::default();
-        store.prune_version_into(&mut batch, 0, id).unwrap();
+        store.stage_version_delete(&mut batch, 0, id).unwrap();
         db.write(batch).unwrap();
 
         assert_eq!(tree_counts(&db), (0, 0), "nothing in the tree namespaces changed");
-        assert_eq!(store.resolve_anchor(&key).unwrap(), Some(id), "the registration itself stands");
+        assert_eq!(store.version_id_for_anchor(&key).unwrap(), Some(id), "the registration itself stands");
     }
 }

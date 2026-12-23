@@ -121,7 +121,7 @@ pub mod test_fixtures {
         },
         processes::{
             dagknight::{
-                umc_tree::{AncestryProbe, Arrival, Capacities, OpenTree, UmcTreeStore, UmcTreeStores},
+                umc_tree::{AncestryProbe, Arrival, Capacities, TreeVersionIds, UmcTreeStore, UmcTreeStores},
                 umc_voting::ColoringReader,
             },
             difficulty::calc_work,
@@ -338,7 +338,7 @@ pub mod test_fixtures {
         }
 
         /// The subgroup's next chain ancestor above the conflict genesis: the
-        /// side's identity in the speculative key.
+        /// branch root in the latest vote key.
         pub fn nca(&self) -> Hash {
             self.reachability.get_next_chain_ancestor(self.subgroup[0], self.conflict_genesis)
         }
@@ -410,9 +410,9 @@ pub mod test_fixtures {
                 let id =
                     tree_store.register_version(ConflictZoneColoringKey::new(self.conflict_genesis, block, self.k, false)).unwrap();
                 let extends = state_ids.get(&self.reader.get_coloring_data(block).selected_parent).copied();
-                let mut builder = tree_store.begin(self.k, OpenTree { extends, publishes_at: id });
+                let mut builder = tree_store.open_tree(self.k, TreeVersionIds { inherited_version: extends, output_version: id });
                 for arrival in self.block_arrivals(block) {
-                    builder.apply(arrival, &self.ancestry_probe());
+                    builder.apply_vote(arrival, &self.ancestry_probe());
                 }
                 builder.publish().unwrap();
                 state_ids.insert(block, id);
@@ -465,11 +465,11 @@ mod tree_voter_tests {
         relations::MemoryRelationsStore,
     };
     use crate::processes::dagknight::stores::DagKnightStores;
+    use crate::processes::dagknight::umc_tree::SegmentTree;
     use crate::processes::dagknight::umc_tree::{
-        AncestryProbe, Arrival, Capacities, MemoryUmcTreeStore, OpenTree, SpeculativeKey, UmcTreeStore, UmcTreeStoreReader,
+        AncestryProbe, Arrival, Capacities, LatestVoteKey, MemoryUmcTreeStore, TreeVersionIds, UmcTreeStore, UmcTreeStoreReader,
         UmcTreeStores, test_support::test_facade,
     };
-    use crate::processes::dagknight::umc_tree::SegmentTree;
     use crate::processes::dagknight::umc_tree_voter::{TreeUmcVoter, umc_deficit_work};
     use crate::processes::difficulty::calc_work;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
@@ -507,9 +507,9 @@ mod tree_voter_tests {
 
         let store = MemoryUmcTreeStore::<Hash, SignedWork>::new();
         let probe = fixture.ancestry_probe();
-        let publishes_at = store.allocate().unwrap();
-        let mut builder = store.begin(fixture.k, OpenTree { extends: None, publishes_at });
-        assert!(builder.apply_delta(fixture.zone_events(), deficit, &probe).accepted, "the replayed zone qualifies at the deficit");
+        let output_version = store.allocate_version_id().unwrap();
+        let mut builder = store.open_tree(fixture.k, TreeVersionIds { inherited_version: None, output_version });
+        assert!(builder.apply_events(fixture.zone_events(), deficit, &probe).accepted, "the replayed zone qualifies at the deficit");
         let minimum = builder.minimum_score().expect("the replayed zone has leaves");
         assert_eq!(minimum, SignedWork::zero(), "hand-derived: the tip leaf sits at zero and no leaf below it");
 
@@ -545,18 +545,18 @@ mod tree_voter_tests {
         count
     }
 
-    /// The vote's speculative publish: exactly one unanchored state per fresh
+    /// The vote's vote publication: exactly one unanchored state per fresh
     /// run, nothing further on a pure repeat, the committed registrations
     /// untouched, and the id durable with that publish.
     #[test]
-    fn tree_vote_publishes_one_speculative_state_per_run() {
+    fn tree_vote_publishes_one_state_per_run() {
         let fixture = Fixture::new();
         let rig = fixture.tree_rig();
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let index = [u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex)];
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let index = [u8::from(DatabaseStorePrefixes::DagKnightUmcVoteVersions)];
         let reserved =
             VersionMap::<ConflictZoneColoringKey>::new(rig.db.clone(), VersionNamespaces::CONFLICT_ZONES, 0).reserve().unwrap();
-        assert_eq!(count_prefixed(&rig.db, &index), 0, "the rig published no speculative state");
+        assert_eq!(count_prefixed(&rig.db, &index), 0, "the rig published no vote state");
 
         let voter = TreeUmcVoter::new(
             fixture.headers.clone(),
@@ -567,18 +567,18 @@ mod tree_voter_tests {
         let first = voter.vote(&fixture.context());
         assert!(first.accepted, "the vote answered");
 
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the vote published a speculative entry");
+        let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the vote published a saved vote");
         assert_eq!(entry.sp, fixture.virtual_cd.selected_parent, "the entry names the run's selected parent");
         assert_eq!(entry.events.len() as u64, first.voting_blocks, "the entry carries the run's whole event list");
         assert_eq!(entry.id, reserved, "the vote published at the id it reserved off the shared image");
-        assert!(rig.tree_store.metadata(fixture.k, entry.id).unwrap().is_some(), "the speculative state is published");
-        assert_eq!(count_prefixed(&rig.db, &index), 1, "one existence key per speculative state");
+        assert!(rig.tree_store.metadata(fixture.k, entry.id).unwrap().is_some(), "the vote state is published");
+        assert_eq!(count_prefixed(&rig.db, &index), 1, "one existence key per vote state");
         let marker = prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &entry.id.to_be_bytes());
         assert!(rig.db.get(marker).unwrap().is_some(), "the id became durable with its publish");
 
         let repeat = voter.vote(&fixture.context());
         assert_eq!(repeat, first, "a pure repeat answers from the published state");
-        let entry_after = rig.tree_store.speculative_entry(&key).unwrap().expect("the entry stands");
+        let entry_after = rig.tree_store.latest_vote(&key).unwrap().expect("the entry stands");
         assert_eq!(entry_after.id, entry.id, "a pure repeat publishes nothing new");
         assert_eq!(count_prefixed(&rig.db, &index), 1, "a pure repeat leaves no second existence key");
 
@@ -615,8 +615,8 @@ mod tree_voter_tests {
         let incremental =
             TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), incremental_rig.tree_store.clone(), deficit);
         let first = incremental.vote(&fixture.context());
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let first_head = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the first run published").id;
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let first_head = incremental_rig.tree_store.latest_vote(&key).unwrap().expect("the first run published").id;
         let second = incremental.vote(&grown_ctx);
 
         let fresh_rig = fixture.tree_rig();
@@ -626,7 +626,7 @@ mod tree_voter_tests {
         assert_eq!(second.root_minimum, rebuilt.root_minimum, "the extension equals the from-scratch rebuild");
         assert_eq!(second.accepted, rebuilt.accepted, "the extension decides like the rebuild");
         assert_eq!(second.voting_blocks, first.voting_blocks + 1, "the grown run votes one more arrival");
-        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = incremental_rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
         assert_eq!(
             anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
@@ -678,8 +678,8 @@ mod tree_voter_tests {
         voter.vote(&first_ctx);
         let second = voter.vote(&second_ctx);
 
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the side published its run");
+        let side = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.latest_vote(&side).unwrap().expect("the side published its run");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, entry.id),
             Some(rig.state_ids[&tip]),
@@ -723,8 +723,8 @@ mod tree_voter_tests {
         let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
         voter.vote(&blue_first_ctx);
         let second = voter.vote(&original);
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, entry.id),
             Some(rig.state_ids[&fixture.virtual_cd.selected_parent]),
@@ -736,7 +736,7 @@ mod tree_voter_tests {
         assert_eq!(second, fresh.vote(&original), "the rebuilt vote equals a vote that never saw the other run");
     }
 
-    /// Every speculative state a zone ever published leaves with the zone,
+    /// Every vote state a zone ever published leaves with the zone,
     /// replaced runs included. Three runs for one side (the selected parent
     /// moves away and back, so two runs are replaced) and the zone prune
     /// through the DagKnight stores leave no record, metadata, marker, side row
@@ -756,8 +756,8 @@ mod tree_voter_tests {
         for &block in fixture.chain().iter() {
             let id = tree.register_version(ConflictZoneColoringKey::new(root, block, k, false)).unwrap();
             let extends = state_ids.get(&fixture.reader.get_coloring_data(block).selected_parent).copied();
-            let mut builder = tree.begin(k, OpenTree { extends, publishes_at: id });
-            builder.apply_delta(fixture.block_arrivals(block), SignedWork::zero(), &fixture.ancestry_probe());
+            let mut builder = tree.open_tree(k, TreeVersionIds { inherited_version: extends, output_version: id });
+            builder.apply_events(fixture.block_arrivals(block), SignedWork::zero(), &fixture.ancestry_probe());
             builder.publish().unwrap();
             state_ids.insert(block, id);
         }
@@ -767,7 +767,7 @@ mod tree_voter_tests {
             tree.clone(),
             umc_deficit_work(k, root, &fixture.headers),
         );
-        let side = SpeculativeKey::new(root, k, fixture.nca());
+        let side = LatestVoteKey::new(root, k, fixture.nca());
         let moved: Hash = 10_u64.into();
         let other_virtual = Arc::new(make_cd(moved, vec![moved], fixture.virtual_cd.mergeset_reds.iter().copied().collect(), 0));
         let other_ctx = UmcVotingContext {
@@ -779,12 +779,12 @@ mod tree_voter_tests {
         };
 
         let run_1 = voter.vote(&fixture.context());
-        let head_1 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        let head_1 = tree.latest_vote(&side).unwrap().unwrap().id;
         voter.vote(&other_ctx);
-        let head_2 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        let head_2 = tree.latest_vote(&side).unwrap().unwrap().id;
         // Back on the first selected parent: a third run replaces the second.
         let run_3 = voter.vote(&fixture.context());
-        let head_3 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        let head_3 = tree.latest_vote(&side).unwrap().unwrap().id;
         assert!(head_1 < head_2 && head_2 < head_3, "each run takes a fresh id");
         assert_eq!(run_3, run_1, "the third run lands where the first did");
 
@@ -793,8 +793,8 @@ mod tree_voter_tests {
             DatabaseStorePrefixes::DagKnightUmcVersions,
             DatabaseStorePrefixes::DagKnightConflictZoneVersions,
             DatabaseStorePrefixes::DagKnightConflictZoneCounter,
-            DatabaseStorePrefixes::DagKnightUmcSpeculative,
-            DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex,
+            DatabaseStorePrefixes::DagKnightUmcVotes,
+            DatabaseStorePrefixes::DagKnightUmcVoteVersions,
         ];
         for namespace in namespaces {
             assert!(count_prefixed(&db, &[u8::from(namespace)]) > 0, "the zone holds keys in {namespace:?} before the prune");
@@ -808,14 +808,14 @@ mod tree_voter_tests {
         dk.forget(&pruned);
 
         assert_eq!(pruned.registrations.len(), fixture.chain().len(), "every committed registration of the zone is pruned");
-        assert_eq!(pruned.speculative.iter().map(|(_, id)| *id).collect::<HashSet<_>>(), HashSet::from([head_1, head_2, head_3]));
+        assert_eq!(pruned.vote_versions.iter().map(|(_, id)| *id).collect::<HashSet<_>>(), HashSet::from([head_1, head_2, head_3]));
         for namespace in namespaces {
             assert_eq!(count_prefixed(&db, &[u8::from(namespace)]), 0, "{namespace:?} is empty after the zone prune");
         }
         for id in [head_1, head_2, head_3] {
-            assert!(tree.metadata(k, id).unwrap().is_none(), "speculative state {id} is gone");
+            assert!(tree.metadata(k, id).unwrap().is_none(), "vote state {id} is gone");
         }
-        assert!(tree.speculative_entry(&side).unwrap().is_none(), "the side row left with the zone");
+        assert!(tree.latest_vote(&side).unwrap().is_none(), "the side row left with the zone");
     }
 
     /// The gray appended to the virtual mergeset grows the event run while the
@@ -847,8 +847,8 @@ mod tree_voter_tests {
         let incremental =
             TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), incremental_rig.tree_store.clone(), deficit);
         let first = incremental.vote(&fixture.context());
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let first_head = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the first run published").id;
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let first_head = incremental_rig.tree_store.latest_vote(&key).unwrap().expect("the first run published").id;
         let second = incremental.vote(&grown_ctx);
 
         let fresh_rig = fixture.tree_rig();
@@ -859,14 +859,14 @@ mod tree_voter_tests {
         assert_eq!(second.accepted, rebuilt.accepted, "the extension decides like the rebuild");
         assert_eq!(second.voting_blocks, first.voting_blocks + 1, "the grown run votes one more arrival");
 
-        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = incremental_rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
         assert_eq!(
             anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
             Some(first_head),
             "the suffix state extends the first run's head, not a rebuild"
         );
-        let fresh_entry = fresh_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let fresh_entry = fresh_rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(fresh_entry.events, entry.events, "both rigs describe the same run");
         assert_ne!(fresh_entry.id, entry.id, "the rigs published distinct states");
     }
@@ -883,8 +883,8 @@ mod tree_voter_tests {
         let first = voter.vote(&fixture.context());
         assert!(!first.accepted, "the fixture zone fails at the negative allowance");
 
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let first_id = rig.tree_store.speculative_entry(&key).unwrap().expect("the failing state is stored").id;
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let first_id = rig.tree_store.latest_vote(&key).unwrap().expect("the failing state is stored").id;
 
         let new_red: Hash = 100_u64.into();
         fixture.add_child(new_red, 17_u64.into());
@@ -901,7 +901,7 @@ mod tree_voter_tests {
             coloring_reader: &fixture.reader,
         };
         voter.vote(&grown_ctx);
-        let extended = rig.tree_store.speculative_entry(&key).unwrap().expect("the entry stands");
+        let extended = rig.tree_store.latest_vote(&key).unwrap().expect("the entry stands");
         assert_ne!(extended.id, first_id, "the run after a failing state extends it");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, extended.id),
@@ -916,21 +916,21 @@ mod tree_voter_tests {
     /// Kills the in-memory fingerprint: a voter that lost its memory and rebuilds
     /// anyway burns a state per restart.
     #[test]
-    fn tree_vote_speculative_resume_survives_a_restart() {
+    fn tree_vote_resumes_after_restart() {
         let fixture = Fixture::new();
         let rig = fixture.tree_rig();
         let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
         let first_voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
         let first = first_voter.vote(&fixture.context());
-        let head = rig.tree_store.speculative_entry(&key).unwrap().expect("the first run published").id;
+        let head = rig.tree_store.latest_vote(&key).unwrap().expect("the first run published").id;
         drop(first_voter);
 
         let second_voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
         let second = second_voter.vote(&fixture.context());
         assert_eq!(second, first, "the restarted voter answers identically");
 
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the entry stands");
+        let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the entry stands");
         assert_eq!(entry.id, head, "the restart published nothing new: a rebuild would have taken a fresh id");
     }
 
@@ -955,8 +955,8 @@ mod tree_voter_tests {
         };
         voter.vote(&other_ctx);
 
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.sp, sp, "the entry names the new run's selected parent");
         assert_eq!(
             entry.events.len(),
@@ -984,7 +984,7 @@ mod tree_voter_tests {
         let tip = fixture.virtual_cd.selected_parent;
         let rig = fixture.tree_rig();
         let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
-        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
 
         // The opening vote: the tip's committed state plus the six foreign
         // reds. Its published head is the streak's first link. The root
@@ -1003,7 +1003,7 @@ mod tree_voter_tests {
                 .expect("the genesis leaf stands in every state")
                 .score
         };
-        let mut head = rig.tree_store.speculative_entry(&key).unwrap().expect("the opening vote published").id;
+        let mut head = rig.tree_store.latest_vote(&key).unwrap().expect("the opening vote published").id;
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, head),
             Some(rig.state_ids[&tip]),
@@ -1040,7 +1040,7 @@ mod tree_voter_tests {
             last = voter.vote(&grown_ctx);
             expected_genesis = expected_genesis - unit;
 
-            let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the arrival's run published");
+            let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the arrival's run published");
             assert!(entry.id > head, "each arrival takes a fresh head");
             assert_eq!(
                 anchor_version(&rig.tree_store, fixture.k, entry.id),
@@ -1087,8 +1087,8 @@ mod tree_voter_tests {
         let fresh = fresh_voter.vote(&fresh_ctx);
         assert_eq!(last.root_minimum, fresh.root_minimum, "the streak's final state equals the from-scratch rebuild");
         assert_eq!(last.accepted, fresh.accepted, "the streak's final decision equals the from-scratch rebuild");
-        let fresh_entry = fresh_rig.tree_store.speculative_entry(&key).unwrap().expect("the fresh voter published");
-        assert_eq!(fresh_entry.events, rig.tree_store.speculative_entry(&key).unwrap().expect("the streak entry stands").events);
+        let fresh_entry = fresh_rig.tree_store.latest_vote(&key).unwrap().expect("the fresh voter published");
+        assert_eq!(fresh_entry.events, rig.tree_store.latest_vote(&key).unwrap().expect("the streak entry stands").events);
         assert!(rig.tree_store.metadata(fixture.k, head).unwrap().is_some(), "the streak's states stay published");
 
         // The parent finally moves: a heavier same-side block becomes the
@@ -1104,7 +1104,7 @@ mod tree_voter_tests {
             coloring_reader: &fixture.reader,
         };
         voter.vote(&moved_ctx);
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.sp, sp, "the entry names the new selected parent");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, entry.id),
@@ -1157,8 +1157,8 @@ mod tree_voter_tests {
         let (_lifetime, tree_store) = test_facade();
         let publish = |extends: Option<u64>, block: Hash| {
             let id = tree_store.register_version(ConflictZoneColoringKey::new(g, block, k, false)).unwrap();
-            let mut builder = tree_store.begin(k, OpenTree { extends, publishes_at: id });
-            builder.apply(Arrival { block, blue: true, work: unit }, &is_ancestor);
+            let mut builder = tree_store.open_tree(k, TreeVersionIds { inherited_version: extends, output_version: id });
+            builder.apply_vote(Arrival { block, blue: true, work: unit }, &is_ancestor);
             builder.publish().unwrap()
         };
         let id_g = publish(None, g);

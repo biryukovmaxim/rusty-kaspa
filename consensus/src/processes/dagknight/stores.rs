@@ -25,14 +25,14 @@ pub struct DagKnightStores {
 pub struct DkPruned {
     /// Colorings removed together with the version id each was registered at.
     pub registrations: Vec<PrunedRegistration>,
-    /// Speculative UMC states removed, each with the k it published into.
-    pub speculative: Vec<(KType, u64)>,
+    /// UMC vote versions removed, each with the k it published into.
+    pub vote_versions: Vec<(KType, u64)>,
 }
 
 impl DkPruned {
     /// Whether the prune removed nothing.
     pub fn is_empty(&self) -> bool {
-        self.registrations.is_empty() && self.speculative.is_empty()
+        self.registrations.is_empty() && self.vote_versions.is_empty()
     }
 }
 
@@ -55,14 +55,14 @@ impl DagKnightStores {
 
     /// Remove everything the conflict zone rooted at `root` stored, into
     /// `batch`: its colorings with their registrations, the UMC states
-    /// published under those registrations, and the zone's speculative vote
+    /// published under those registrations, and the zone's saved vote
     /// states. Nothing becomes durable until the batch commits; call
     /// [`Self::forget`] with the result afterwards.
     pub fn prune_rooted_into(&self, batch: &mut WriteBatch, root: Hash) -> StoreResult<DkPruned> {
         let registrations = self.coloring_store.delete_rooted_range(batch, root)?;
-        let speculative = self.umc_tree_store.prune_speculative_into(batch, root)?;
-        self.umc_tree_store.prune_versions_into(batch, &registrations)?;
-        Ok(DkPruned { registrations, speculative })
+        let vote_versions = self.umc_tree_store.stage_vote_deletes(batch, root)?;
+        self.umc_tree_store.stage_version_deletes(batch, &registrations)?;
+        Ok(DkPruned { registrations, vote_versions })
     }
 
     /// Drop what [`Self::prune_rooted_into`] removed from every read cache.
@@ -74,7 +74,7 @@ impl DagKnightStores {
                 .registrations
                 .iter()
                 .map(|registration| registration.version)
-                .chain(pruned.speculative.iter().map(|(_, version)| *version)),
+                .chain(pruned.vote_versions.iter().map(|(_, version)| *version)),
         );
     }
 }
