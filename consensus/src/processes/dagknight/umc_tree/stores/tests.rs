@@ -458,11 +458,7 @@ fn randomized_ops_match_unbounded_oracle() {
         assert_eq!(stores.version_id_for_anchor(&key).unwrap(), Some(version), "facade registered version {version}");
         assert_eq!(oracle.version_id_for_anchor(&key).unwrap(), Some(version), "oracle registered version {version}");
         registered.push((key, version));
-        assert_eq!(
-            stores.scores(2, version).unwrap(),
-            oracle.scores(2, oracle_version).unwrap(),
-            "scores after version {version}"
-        );
+        assert_eq!(stores.scores(2, version).unwrap(), oracle.scores(2, oracle_version).unwrap(), "scores after version {version}");
         assert_eq!(
             stores.minimum_score(2, version).unwrap(),
             oracle.minimum_score(2, oracle_version).unwrap(),
@@ -607,10 +603,7 @@ fn late_publish_of_an_older_id_reads_from_the_database() {
     assert_eq!(publish_leaf(old_id, 10), old_id);
 
     // The older publish dropped out at once: the caches keep the highest versions.
-    assert!(
-        stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, old_id, 0, 0, 0)).is_none(),
-        "not in the node cache"
-    );
+    assert!(stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, old_id, 0, 0, 0)).is_none(), "not in the node cache");
     assert!(
         stores.caches.lock().versions.get(&VersionKey::new(stores.db.version_prefix, old_id, 0)).is_none(),
         "not in the metadata cache"
@@ -676,11 +669,7 @@ fn forget_versions_clears_the_caches() {
     );
 
     stores.forget_versions([v0]);
-    assert_eq!(
-        stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap(),
-        None,
-        "the dead version reads as absent, not stale"
-    );
+    assert_eq!(stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap(), None, "the dead version reads as absent, not stale");
     assert!(stores.get_node(0, NodeRef { version: v1, h: 0, j: 1 }).unwrap().is_some(), "the survivor answers");
     assert!(stores.metadata(0, v1).unwrap().is_some(), "the survivor's metadata answers");
 }
@@ -765,10 +754,7 @@ fn pruned_conflict_reclaims_every_namespace() {
     for key in keys_a.iter().chain(&keys_b) {
         assert!(tree.version_id_for_anchor(key).unwrap().is_some());
     }
-    assert!(
-        tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap().is_some(),
-        "a leaf record only root a's latest state has"
-    );
+    assert!(tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap().is_some(), "a leaf record only root a's latest state has");
     let survivor_before: Vec<StateSnapshot> = [x1, x2].iter().map(|&id| read_state(&tree, k, id)).collect();
 
     // One batch, one commit, then the caches are forgotten.
@@ -788,11 +774,7 @@ fn pruned_conflict_reclaims_every_namespace() {
 
     // The coloring and registration namespaces hold root b's entries only.
     assert_eq!(count_prefixed(&db, &[u8::from(DatabaseStorePrefixes::DagKnight)]), keys_b.len(), "namespace 80");
-    assert_eq!(
-        count_prefixed(&db, &[u8::from(DatabaseStorePrefixes::DagKnightConflictZoneVersions)]),
-        keys_b.len(),
-        "namespace 85"
-    );
+    assert_eq!(count_prefixed(&db, &[u8::from(DatabaseStorePrefixes::DagKnightConflictZoneVersions)]), keys_b.len(), "namespace 85");
 
     // The pruned ids keep no markers; root b's keep theirs.
     let marker_of = |id: u64| {
@@ -901,9 +883,7 @@ fn vote_states_are_pruned_with_the_zone() {
     let mut heads = Vec::new();
     for (value, sp) in [(3u64, 33u64), (4, 44)] {
         let id = stores.reserve_id().unwrap();
-        stores
-            .commit_vote(0, leaf_state(id, value), &key, &UmcVoteState { id, sp: Hash::from_u64_word(sp), events: vec![] })
-            .unwrap();
+        stores.commit_vote(0, leaf_state(id, value), &key, &UmcVoteState { id, sp: Hash::from_u64_word(sp), events: vec![] }).unwrap();
         heads.push(id);
     }
     assert_eq!(stores.latest_vote(&key).unwrap().unwrap().id, heads[1], "the second run replaced the side's row");

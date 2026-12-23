@@ -79,14 +79,8 @@ fn older_versions_stay_readable() {
     store.commit_version(0, sample_version(second, 11)).unwrap();
     assert_eq!(second, first + 1, "allocations take consecutive ids off the shared space");
 
-    assert!(matches!(
-        store.get_node(0, NodeRef { version: second, h: 0, j: 0 }).unwrap(),
-        Some(NodeRecord::Leaf { value: 11, .. })
-    ));
-    assert!(matches!(
-        store.get_node(0, NodeRef { version: first, h: 0, j: 0 }).unwrap(),
-        Some(NodeRecord::Leaf { value: 10, .. })
-    ));
+    assert!(matches!(store.get_node(0, NodeRef { version: second, h: 0, j: 0 }).unwrap(), Some(NodeRecord::Leaf { value: 11, .. })));
+    assert!(matches!(store.get_node(0, NodeRef { version: first, h: 0, j: 0 }).unwrap(), Some(NodeRecord::Leaf { value: 10, .. })));
     assert!(store.get_node(0, NodeRef { version: second, h: 5, j: 3 }).unwrap().is_none());
 }
 
