@@ -164,14 +164,21 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events: &[Arrival<Hash, SignedWork>],
         committed: u64,
     ) -> VoteResume {
-        let previous = tree.latest_vote(vote_key).expect("saved vote read failed");
-        let Some(entry) = previous else {
-            return VoteResume { extends: committed, run: events.to_vec() };
+        let replay = || VoteResume { extends: committed, run: events.to_vec() };
+        let Some(entry) = tree.latest_vote(vote_key).expect("saved vote read failed") else {
+            return replay();
         };
+        if entry.sp != sp {
+            return replay();
+        }
         // An arrival counts as applied only with the color the previous run gave
         // its block: a new block can turn a mergeset block red.
         let applied: BlockHashMap<bool> = entry.events.iter().map(|arrival| (arrival.block, arrival.blue)).collect();
         let arrivals: BlockHashMap<bool> = events.iter().map(|arrival| (arrival.block, arrival.blue)).collect();
+        if !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) {
+            return replay();
+        }
+
         let run: Vec<Arrival<Hash, SignedWork>> =
             events.iter().copied().filter(|arrival| applied.get(&arrival.block) != Some(&arrival.blue)).collect();
         // Topological order: an arrival new to the run may not be an ancestor of
@@ -180,8 +187,8 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let keeps_order = run
             .iter()
             .all(|fresh| entry.events.iter().all(|old| !self.reachability_service.is_dag_ancestor_of(fresh.block, old.block)));
-        if entry.sp != sp || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) || !keeps_order {
-            return VoteResume { extends: committed, run: events.to_vec() };
+        if !keeps_order {
+            return replay();
         }
         VoteResume { extends: entry.id, run }
     }

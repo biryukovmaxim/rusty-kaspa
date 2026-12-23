@@ -114,25 +114,13 @@ impl<
     R: ReachabilityStoreReader + Clone,
 > DagknightExecutor<C, O, D, R>
 {
+    /// Select a parent and order the other parents by conflict.
+    ///
+    /// At each conflict genesis, group parents by their next chain ancestor.
+    /// Rank the groups using tree-backed UMC votes and break ties among the
+    /// highest-ranked groups. Continue within the winning group until one
+    /// parent remains.
     pub fn dagknight(&self, parents: &[Hash]) -> DagknightData {
-        /*
-            input: a set of block parents
-            output: the selected parent + incremental metadata
-
-            Algo scheme:
-                Run DK from the bottom up per conflict, for each conflict search through k and find the minimal
-                committed k-cluster which confirms to UMC cascade voting with parameter d=sqrt(k)
-
-            High-level tasks/challenges:
-                1. Incremental k-colouring -- known from GD
-                2. Iterating through conflicts -- requires finding the common chain-ancestor which
-                   is a simple operation, though it might require optimizing with an indexed chain
-                   (and using logarithmic step searches)
-                3. Representatives (alternatively: gray blocks)
-                4. Tie-breaking rule
-                5. Cascade voting -- requires most thought for making incremental
-        */
-
         // g = find LCCA
         let mut conflict_genesis = self.common_chain_ancestor(parents);
         let mut curr_subgroup = Arc::new(parents.iter().unique().copied().collect_vec());
