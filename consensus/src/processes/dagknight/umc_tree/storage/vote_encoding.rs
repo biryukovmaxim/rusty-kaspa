@@ -5,7 +5,7 @@ use kaspa_hashes::Hash;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::super::Arrival;
-use super::encoding::ScoreWire;
+use super::tree_encoding::ScoreWire;
 use super::umc_votes::UmcVoteState;
 
 /// Wire: `id (u64 BE) | sp (32) | events_len (u32) | events (block 32 | blue 1

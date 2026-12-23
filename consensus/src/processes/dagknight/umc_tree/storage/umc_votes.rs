@@ -19,7 +19,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use super::super::Arrival;
 use super::super::records::Score;
-use super::encoding::ScoreWire;
+use super::tree_encoding::ScoreWire;
 use super::vote_encoding::{decode, encode};
 
 /// Looks up the latest saved vote for a zone, search width `k`, and selected-parent branch.

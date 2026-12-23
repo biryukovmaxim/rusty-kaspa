@@ -15,9 +15,9 @@ use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreError, StoreResu
 use kaspa_database::registry::DatabaseStorePrefixes;
 
 use super::super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
-use super::encoding::{ScoreWire, ValueWire, decode_metadata, decode_node, encode_metadata, encode_node};
 use super::keys::{NodeKey, VersionKey};
 use super::store_api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
+use super::tree_encoding::{ScoreWire, ValueWire, decode_metadata, decode_node, encode_metadata, encode_node};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
 /// RocksDB-backed store of published UMC tree records, sharing the database
