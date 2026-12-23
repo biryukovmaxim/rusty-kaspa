@@ -22,7 +22,7 @@
 mod api;
 mod apply_events;
 mod cache;
-mod db;
+mod db_store;
 mod keys;
 #[cfg(test)]
 mod memory_store;
@@ -34,7 +34,7 @@ mod umc_votes;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use apply_events::{Arrival, VoteOutcome};
-pub use db::DbUmcTreeStore;
+pub use db_store::DbUmcTreeStore;
 pub use keys::{NodeKey, VersionKey};
 #[cfg(test)]
 pub use memory_store::MemoryUmcTreeStore;

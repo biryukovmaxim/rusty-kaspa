@@ -30,7 +30,7 @@ use rocksdb::WriteBatch;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::cache::BoundedCache;
-use super::db::DbUmcTreeStore;
+use super::db_store::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata};
 use super::tree::{TreeVersionIds, UmcTree};
