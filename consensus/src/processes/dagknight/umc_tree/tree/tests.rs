@@ -1,4 +1,4 @@
-use super::super::apply_events::Arrival;
+use super::super::Arrival;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
