@@ -12,7 +12,7 @@
 //!
 //! * memory: an exact, unbounded store for tests, keyed as the database level;
 //! * database ([`DbUmcTreeStore`]): rocksdb via the kaspa-database Stores API, fixed-layout zerocopy wire values;
-//! * facade ([`UmcTreeStores`]): bounded caches with transparent DB fallback,
+//! * facade ([`CachedUmcTreeStore`]): bounded caches with transparent DB fallback,
 //!   the production singleton across all k, which also keeps the saved
 //!   vote states ([`UmcVoteState`]).
 //!
@@ -21,7 +21,6 @@
 
 mod api;
 mod apply_events;
-mod version_cache;
 mod db_store;
 mod keys;
 #[cfg(test)]
@@ -31,6 +30,7 @@ mod segment_tree;
 mod stores;
 mod tree;
 mod umc_votes;
+mod version_cache;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use apply_events::{Arrival, VoteOutcome};
@@ -42,7 +42,7 @@ pub use memory_store::MemoryUmcTreeStore;
 pub use records::collect_scores;
 pub use records::{LeafScore, NodeCoordinate, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
 pub use segment_tree::SegmentTree;
-pub use stores::{Capacities, UmcTreeStores};
+pub use stores::{CachedUmcTreeStore, TreeCacheCapacities};
 pub use tree::{AncestryProbe, TreeVersionIds, UmcTree};
 pub use umc_votes::{LatestVoteKey, UmcVoteState};
 
@@ -60,7 +60,7 @@ pub(crate) mod test_support {
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
 
-    use super::{Capacities, SegmentTree, TreeVersionIds, UmcTree, UmcTreeStore, UmcTreeStores};
+    use super::{CachedUmcTreeStore, SegmentTree, TreeCacheCapacities, TreeVersionIds, UmcTree, UmcTreeStore};
     use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, DbConflictZoneColoringStore};
     use crate::processes::dagknight::umc_voting::SignedWork;
 
@@ -92,20 +92,21 @@ pub(crate) mod test_support {
     /// A UMC tree facade over its own temporary database and version map, with
     /// the production cache capacities. The caller drops the returned lifetime
     /// after everything built on the facade.
-    pub(crate) fn test_facade() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>) {
+    pub(crate) fn test_facade() -> (DbLifetime, Arc<CachedUmcTreeStore<Hash, SignedWork>>) {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
-        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)))
+        (lt, Arc::new(CachedUmcTreeStore::new(db, versions, TreeCacheCapacities::PRODUCTION)))
     }
 
     /// A UMC tree facade and a committed coloring store over one temporary
     /// database and one version map: the production sharing of one id image,
     /// for rigs that both insert colorings and publish states. The caller drops
     /// the returned lifetime after everything built on the stores.
-    pub(crate) fn test_facade_with_coloring() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>, Arc<DbConflictZoneColoringStore>) {
+    pub(crate) fn test_facade_with_coloring()
+    -> (DbLifetime, Arc<CachedUmcTreeStore<Hash, SignedWork>>, Arc<DbConflictZoneColoringStore>) {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
         let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)), coloring)
+        (lt, Arc::new(CachedUmcTreeStore::new(db, versions, TreeCacheCapacities::PRODUCTION)), coloring)
     }
 }

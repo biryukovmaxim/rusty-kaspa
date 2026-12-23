@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 /// the first entry is always the coldest: past capacity the lowest versions
 /// leave, whatever k or coordinate they belong to, and an entry older than
 /// everything retained is not kept at all.
-pub(crate) struct BoundedCache<K: Ord + Copy, V> {
+pub(crate) struct VersionCache<K: Ord + Copy, V> {
     /// Retained entries in storage-key order.
     entries: BTreeMap<K, V>,
     /// Maximum number of retained entries.
     capacity: usize,
 }
 
-impl<K: Ord + Copy, V> BoundedCache<K, V> {
+impl<K: Ord + Copy, V> VersionCache<K, V> {
     /// Cache holding at most `capacity` entries; asserts `capacity > 0`.
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
@@ -60,7 +60,7 @@ mod tests {
     use super::super::keys::NodeKey;
 
     /// Versions a cache holds entries for, lowest first.
-    fn retained<V>(cache: &BoundedCache<NodeKey, V>) -> Vec<u64> {
+    fn retained<V>(cache: &VersionCache<NodeKey, V>) -> Vec<u64> {
         cache.entries.keys().map(|key| key.version()).collect()
     }
 
@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn capacity_drops_the_lowest_version_first() {
         let prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
-        let mut cache = BoundedCache::<NodeKey, u64>::new(3);
+        let mut cache = VersionCache::<NodeKey, u64>::new(3);
         for version in 0..3u64 {
             cache.insert(NodeKey::new(prefix, version, 0, 0, version), version);
         }
@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn insert_below_the_retained_versions_is_dropped() {
         let prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
-        let mut cache = BoundedCache::<NodeKey, u64>::new(2);
+        let mut cache = VersionCache::<NodeKey, u64>::new(2);
         cache.insert(NodeKey::new(prefix, 5, 0, 0, 0), 5);
         cache.insert(NodeKey::new(prefix, 7, 0, 0, 0), 7);
         cache.insert(NodeKey::new(prefix, 3, 0, 0, 0), 3);
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn remove_versions_removes_exactly_the_dead() {
         let prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
-        let mut cache = BoundedCache::<NodeKey, u64>::new(100);
+        let mut cache = VersionCache::<NodeKey, u64>::new(100);
         for version in 1..=5u64 {
             cache.insert(NodeKey::new(prefix, version, version as u16, 0, version), version);
         }

@@ -22,7 +22,7 @@ use kaspa_consensus::{
         dagknight::{
             DagknightCounters,
             protocol::DagknightExecutor,
-            umc_tree::{Capacities, UmcTreeStores},
+            umc_tree::{CachedUmcTreeStore, TreeCacheCapacities},
         },
         reachability::tests::{DagBlock, DagBuilder},
     },
@@ -104,7 +104,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
     let (_tree_store_lifetime, tree_store) = {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
-        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)))
+        (lt, Arc::new(CachedUmcTreeStore::new(db, versions, TreeCacheCapacities::PRODUCTION)))
     };
 
     let dk_executor = DagknightExecutor {

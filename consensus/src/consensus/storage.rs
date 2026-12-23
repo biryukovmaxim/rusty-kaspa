@@ -28,7 +28,7 @@ use crate::{
     processes::{
         dagknight::{
             stores::DagKnightStores,
-            umc_tree::{Capacities, UmcTreeStores},
+            umc_tree::{CachedUmcTreeStore, TreeCacheCapacities},
         },
         ghostdag::ordering::SortableBlock,
         reachability::inquirer as reachability,
@@ -289,7 +289,7 @@ impl ConsensusStorage {
         let conflict_zone_versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, ANCHOR_CACHE_ENTRIES);
         let coloring_store =
             Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build(), conflict_zone_versions.clone()));
-        let umc_tree_store = Arc::new(UmcTreeStores::new(db.clone(), conflict_zone_versions, Capacities::PRODUCTION));
+        let umc_tree_store = Arc::new(CachedUmcTreeStore::new(db.clone(), conflict_zone_versions, TreeCacheCapacities::PRODUCTION));
         let dagknight_stores = DagKnightStores::new(coloring_store, umc_tree_store);
 
         Arc::new(Self {

@@ -121,7 +121,7 @@ pub mod test_fixtures {
         },
         processes::{
             dagknight::{
-                umc_tree::{AncestryProbe, Arrival, Capacities, TreeVersionIds, UmcTreeStore, UmcTreeStores},
+                umc_tree::{AncestryProbe, Arrival, CachedUmcTreeStore, TreeCacheCapacities, TreeVersionIds, UmcTreeStore},
                 umc_voting::ColoringReader,
             },
             difficulty::calc_work,
@@ -403,7 +403,7 @@ pub mod test_fixtures {
         pub fn tree_rig(&self) -> TreeRig {
             let (lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
             let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
-            let tree_store = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
+            let tree_store = Arc::new(CachedUmcTreeStore::new(db.clone(), versions, TreeCacheCapacities::PRODUCTION));
             let chain = self.chain();
             let mut state_ids: HashMap<Hash, u64> = HashMap::new();
             for &block in &chain {
@@ -425,7 +425,7 @@ pub mod test_fixtures {
     /// state id of every chain block, and the chain the states were built along.
     pub struct TreeRig {
         /// The facade the votes run over.
-        pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        pub tree_store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
         /// Published state id of every chain block, conflict genesis included.
         pub state_ids: HashMap<Hash, u64>,
         /// The selected-parent chain from the conflict genesis to the virtual selected
@@ -467,8 +467,8 @@ mod tree_voter_tests {
     use crate::processes::dagknight::stores::DagKnightStores;
     use crate::processes::dagknight::umc_tree::SegmentTree;
     use crate::processes::dagknight::umc_tree::{
-        AncestryProbe, Arrival, Capacities, LatestVoteKey, MemoryUmcTreeStore, TreeVersionIds, UmcTreeStore, UmcTreeStoreReader,
-        UmcTreeStores, test_support::test_facade,
+        AncestryProbe, Arrival, CachedUmcTreeStore, LatestVoteKey, MemoryUmcTreeStore, TreeCacheCapacities, TreeVersionIds,
+        UmcTreeStore, UmcTreeStoreReader, test_support::test_facade,
     };
     use crate::processes::dagknight::umc_tree_voter::{TreeUmcVoter, umc_deficit_work};
     use crate::processes::difficulty::calc_work;
@@ -518,7 +518,7 @@ mod tree_voter_tests {
     }
 
     /// The state's `anchor_version`: the id it extends, or `None` from scratch.
-    fn anchor_version(store: &UmcTreeStores<Hash, SignedWork>, k: KType, id: u64) -> Option<u64> {
+    fn anchor_version(store: &CachedUmcTreeStore<Hash, SignedWork>, k: KType, id: u64) -> Option<u64> {
         store.metadata(k, id).unwrap().expect("the state is published").anchor_version
     }
 
@@ -747,7 +747,7 @@ mod tree_voter_tests {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
         let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        let tree = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
+        let tree = Arc::new(CachedUmcTreeStore::new(db.clone(), versions, TreeCacheCapacities::PRODUCTION));
         let dk = DagKnightStores::new(coloring, tree.clone());
         let k = fixture.k;
         let root = fixture.conflict_genesis;

@@ -656,7 +656,7 @@ mod tests {
     };
     use crate::processes::dagknight::stores::DagKnightStores;
     use crate::processes::dagknight::umc_tree::{
-        Capacities, LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores,
+        CachedUmcTreeStore, LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, TreeCacheCapacities, UmcTreeStore, UmcTreeStoreReader,
         VersionMetadata,
     };
     use crate::processes::dagknight::umc_voting::SignedWork;
@@ -1339,7 +1339,7 @@ mod tests {
         /// Shared database handle, for checks that read around the stores' caches.
         db: Arc<DB>,
         coloring_store: Arc<DbConflictZoneColoringStore>,
-        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        tree_store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
         /// Keeps the database alive; declared last so it drops after the stores
         /// that hold database references.
         _lt: DbLifetime,
@@ -1354,7 +1354,7 @@ mod tests {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
         let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        let tree_store = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
+        let tree_store = Arc::new(CachedUmcTreeStore::new(db.clone(), versions, TreeCacheCapacities::PRODUCTION));
         ZoneStores { db, coloring_store, tree_store, _lt }
     }
 
@@ -1517,7 +1517,7 @@ mod tests {
     fn assert_states_match_oracle(
         manager: &ZoneManager,
         reachability: &MTReachabilityService<MemoryReachabilityStore>,
-        tree: &UmcTreeStores<Hash, SignedWork>,
+        tree: &CachedUmcTreeStore<Hash, SignedWork>,
         root: Hash,
         k: KType,
         blocks: &[Hash],

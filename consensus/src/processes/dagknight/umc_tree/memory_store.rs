@@ -10,10 +10,10 @@ use kaspa_database::registry::DatabaseStorePrefixes;
 use parking_lot::Mutex;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-use super::version_cache::BoundedCache;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
 use super::tree::{TreeVersionIds, UmcTree};
+use super::version_cache::VersionCache;
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
 /// Exact unbounded in-memory store, keyed as the database level keys records.
@@ -24,9 +24,9 @@ pub struct MemoryUmcTreeStore<T, S> {
     /// Next id to hand out; ids are never reused.
     next_version_id: AtomicU64,
     /// Published node records keyed exactly as the database level keys them.
-    nodes: Mutex<BoundedCache<NodeKey, NodeRecord<T, S>>>,
+    nodes: Mutex<VersionCache<NodeKey, NodeRecord<T, S>>>,
     /// Published version metadata keyed exactly as the database level keys it.
-    versions: Mutex<BoundedCache<VersionKey, VersionMetadata>>,
+    versions: Mutex<VersionCache<VersionKey, VersionMetadata>>,
     /// Registered version id of each anchor key.
     anchors: Mutex<HashMap<ConflictZoneColoringKey, u64>>,
 }
@@ -35,8 +35,8 @@ impl<T, S> Default for MemoryUmcTreeStore<T, S> {
     fn default() -> Self {
         Self {
             next_version_id: AtomicU64::new(0),
-            nodes: Mutex::new(BoundedCache::new(usize::MAX)),
-            versions: Mutex::new(BoundedCache::new(usize::MAX)),
+            nodes: Mutex::new(VersionCache::new(usize::MAX)),
+            versions: Mutex::new(VersionCache::new(usize::MAX)),
             anchors: Mutex::new(HashMap::new()),
         }
     }

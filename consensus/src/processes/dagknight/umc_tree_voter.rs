@@ -33,7 +33,8 @@ use crate::{
     processes::{
         dagknight::{
             umc_tree::{
-                AncestryProbe, Arrival, LatestVoteKey, TreeVersionIds, UmcTreeStoreReader, UmcTreeStores, UmcVoteState, VoteOutcome,
+                AncestryProbe, Arrival, CachedUmcTreeStore, LatestVoteKey, TreeVersionIds, UmcTreeStoreReader, UmcVoteState,
+                VoteOutcome,
             },
             umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         },
@@ -56,7 +57,7 @@ pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone
     /// Reachability behind the ancestry probes.
     reachability_service: MTReachabilityService<R>,
     /// The UMC tree the vote reads and publishes states through.
-    store: Arc<UmcTreeStores<Hash, SignedWork>>,
+    store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
     /// Work the root minimum may fall short of.
     deficit: SignedWork,
 }
@@ -66,7 +67,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     pub fn new(
         headers_store: Arc<O>,
         reachability_service: MTReachabilityService<R>,
-        store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
         deficit: SignedWork,
     ) -> Self {
         Self { headers_store, reachability_service, store, deficit }
@@ -158,7 +159,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     /// parent's committed state with the whole run.
     fn plan_vote_resume(
         &self,
-        tree: &UmcTreeStores<Hash, SignedWork>,
+        tree: &CachedUmcTreeStore<Hash, SignedWork>,
         vote_key: &LatestVoteKey,
         sp: Hash,
         events: &[Arrival<Hash, SignedWork>],

@@ -8,7 +8,7 @@ use kaspa_database::prelude::StoreResult;
 use kaspa_hashes::Hash;
 use rocksdb::WriteBatch;
 
-use super::{umc_tree::UmcTreeStores, umc_voting::SignedWork};
+use super::{umc_tree::CachedUmcTreeStore, umc_voting::SignedWork};
 use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringStore, DbConflictZoneColoringStore, PrunedRegistration};
 
 /// The DagKnight stores over the consensus database: the conflict-zone
@@ -17,7 +17,7 @@ pub struct DagKnightStores {
     /// The conflict-zone coloring store.
     coloring_store: Arc<DbConflictZoneColoringStore>,
     /// The UMC tree facade.
-    umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+    umc_tree_store: Arc<CachedUmcTreeStore<Hash, SignedWork>>,
 }
 
 /// What a rooted prune removed from the stores.
@@ -39,7 +39,7 @@ impl DkPruned {
 impl DagKnightStores {
     /// Pairs the two stores, which must share one version map: the tree publishes
     /// states under the ids the coloring store registers.
-    pub fn new(coloring_store: Arc<DbConflictZoneColoringStore>, umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>) -> Self {
+    pub fn new(coloring_store: Arc<DbConflictZoneColoringStore>, umc_tree_store: Arc<CachedUmcTreeStore<Hash, SignedWork>>) -> Self {
         Self { coloring_store, umc_tree_store }
     }
 
@@ -49,7 +49,7 @@ impl DagKnightStores {
     }
 
     /// The UMC tree facade.
-    pub fn umc_tree_store(&self) -> &Arc<UmcTreeStores<Hash, SignedWork>> {
+    pub fn umc_tree_store(&self) -> &Arc<CachedUmcTreeStore<Hash, SignedWork>> {
         &self.umc_tree_store
     }
 

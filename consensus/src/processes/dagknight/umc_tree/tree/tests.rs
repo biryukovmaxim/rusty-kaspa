@@ -13,7 +13,7 @@ use rand::{Rng, SeedableRng};
 
 use super::super::api::UmcTreeStoreReader;
 use super::super::memory_store::MemoryUmcTreeStore;
-use super::super::stores::{Capacities, UmcTreeStores};
+use super::super::stores::{CachedUmcTreeStore, TreeCacheCapacities};
 use super::super::test_support::{AnchorInput, anchor_key};
 use crate::processes::dagknight::umc_voting::SignedWork;
 use kaspa_database::prelude::{VersionMap, VersionNamespaces};
@@ -209,10 +209,10 @@ fn scan_leaves_reads_without_pushing() {
 #[test]
 fn algorithm_against_facade_over_temp_db() {
     let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-    let stores = UmcTreeStores::<u64, i64>::new(
+    let stores = CachedUmcTreeStore::<u64, i64>::new(
         db.clone(),
         VersionMap::new(db, VersionNamespaces::CONFLICT_ZONES, 0),
-        Capacities { nodes: 100, metadata: 100 },
+        TreeCacheCapacities { nodes: 100, metadata: 100 },
     );
     let v0 = {
         let mut b = begin_fresh(&stores, 3, None);

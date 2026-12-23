@@ -1,7 +1,7 @@
 //! Bounded-memory UMC tree store with transparent DB fallback: the production
 //! singleton across all k.
 //!
-//! A concrete struct (like `SmtStores`) shared as `Arc<UmcTreeStores>`: the db
+//! A concrete struct (like `SmtStores`) shared as `Arc<CachedUmcTreeStore>`: the db
 //! level is safe for concurrent use on its own, and the two bounded caches sit
 //! behind one interior lock.
 //!
@@ -29,30 +29,30 @@ use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-use super::version_cache::BoundedCache;
 use super::db_store::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata};
 use super::tree::{TreeVersionIds, UmcTree};
 use super::umc_votes::{LatestVoteKey, UmcVoteState, UmcVoteStore};
+use super::version_cache::VersionCache;
 use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};
 
 /// Entry-count capacities of the facade's caches.
 #[derive(Clone, Copy, Debug)]
-pub struct Capacities {
+pub struct TreeCacheCapacities {
     /// Maximum cached node records.
     pub nodes: usize,
     /// Maximum cached version-metadata entries.
     pub metadata: usize,
 }
 
-impl Capacities {
+impl TreeCacheCapacities {
     /// The production capacities.
-    pub const PRODUCTION: Capacities = Capacities { nodes: 4096, metadata: 1024 };
+    pub const PRODUCTION: TreeCacheCapacities = TreeCacheCapacities { nodes: 4096, metadata: 1024 };
 }
 
 /// Bounded-memory UMC tree store with DB fallback: the production singleton across all k.
-pub struct UmcTreeStores<T, S> {
+pub struct CachedUmcTreeStore<T, S> {
     /// DB level answering every cache miss.
     db: DbUmcTreeStore<T, S>,
     /// Both bounded caches under one lock.
@@ -64,20 +64,20 @@ pub struct UmcTreeStores<T, S> {
 /// The facade's node-record and version-metadata caches, locked together.
 struct Caches<T, S> {
     /// Node-record cache; a miss falls back to a DB point get.
-    nodes: BoundedCache<NodeKey, NodeRecord<T, S>>,
+    nodes: VersionCache<NodeKey, NodeRecord<T, S>>,
     /// Version-metadata cache; a miss falls back to a DB point get.
-    versions: BoundedCache<VersionKey, VersionMetadata>,
+    versions: VersionCache<VersionKey, VersionMetadata>,
 }
 
-impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
+impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
     /// Facade over `db` whose caches hold at most the entries of `capacities`,
     /// reading registrations from `anchors`.
-    pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: Capacities) -> Self {
+    pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: TreeCacheCapacities) -> Self {
         Self {
             db: DbUmcTreeStore::new(db.clone(), anchors),
             caches: Mutex::new(Caches {
-                nodes: BoundedCache::new(capacities.nodes),
-                versions: BoundedCache::new(capacities.metadata),
+                nodes: VersionCache::new(capacities.nodes),
+                versions: VersionCache::new(capacities.metadata),
             }),
             umc_votes: UmcVoteStore::new(db),
         }
@@ -175,7 +175,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     }
 }
 
-impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for UmcTreeStores<T, S> {
+impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for CachedUmcTreeStore<T, S> {
     fn version_id_for_anchor(&self, anchor_key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
         self.db.version_id_for_anchor(anchor_key)
     }
@@ -197,7 +197,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
     }
 }
 
-impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeStores<T, S> {
+impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for CachedUmcTreeStore<T, S> {
     #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
         self.db.register_version(key)
@@ -243,7 +243,7 @@ mod tests {
 
     use crate::model::stores::conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, DbConflictZoneColoringStore};
 
-    type Facade = UmcTreeStores<u64, i64>;
+    type Facade = CachedUmcTreeStore<u64, i64>;
 
     fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
         pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
@@ -253,7 +253,7 @@ mod tests {
     /// entries; each call builds its own id image over its database.
     fn facade(db: Arc<DB>, nodes: usize, metadata: usize, anchors: usize) -> Facade {
         let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, anchors);
-        Facade::new(db, map, Capacities { nodes, metadata })
+        Facade::new(db, map, TreeCacheCapacities { nodes, metadata })
     }
 
     /// Open a builder at a freshly allocated unanchored id.
@@ -955,7 +955,7 @@ mod tests {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let anchors = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), anchors.clone()));
-        let tree = Arc::new(Facade::new(db.clone(), anchors, Capacities { nodes: 100, metadata: 100 }));
+        let tree = Arc::new(Facade::new(db.clone(), anchors, TreeCacheCapacities { nodes: 100, metadata: 100 }));
         let k = 2;
         // Register `key`'s coloring and publish a chained state under the id
         // the registration allocated, exactly as a committed insert does.
