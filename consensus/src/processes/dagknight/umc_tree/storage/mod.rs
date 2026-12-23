@@ -2,6 +2,7 @@
 
 mod cached_store;
 mod db_store;
+mod encoding;
 mod keys;
 #[cfg(test)]
 mod memory_store;
@@ -10,6 +11,7 @@ mod version_cache;
 
 pub use cached_store::{CachedUmcTreeStore, TreeCacheCapacities};
 pub use db_store::DbUmcTreeStore;
+pub use encoding::{ScoreWire, SignedWorkWire, ValueWire};
 pub use keys::{NodeKey, VersionKey};
 #[cfg(test)]
 pub use memory_store::MemoryUmcTreeStore;

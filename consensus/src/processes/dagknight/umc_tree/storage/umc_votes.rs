@@ -18,7 +18,8 @@ use zerocopy::byteorder::big_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use super::super::apply_events::Arrival;
-use super::super::records::{Score, ScoreWire};
+use super::super::records::Score;
+use super::encoding::ScoreWire;
 
 /// Looks up the latest saved vote for a zone, search width `k`, and selected-parent branch.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, PartialEq, Eq, Debug)]
