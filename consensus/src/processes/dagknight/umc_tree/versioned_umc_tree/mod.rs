@@ -11,11 +11,12 @@ use std::ops::Range;
 use kaspa_consensus_core::KType;
 
 use super::UmcTreeStore;
-#[cfg(test)]
-use super::records::{LeafScore, collect_scores};
 use super::records::{
+    ChildSide::{Left, Right},
     NodeCoordinate, NodeRecord, NodeRef, Score, child_of, leaf_range, min_opt, range_fully_contains, ranges_are_disjoint, split_range,
 };
+#[cfg(test)]
+use super::records::{LeafScore, collect_scores};
 use super::segment_tree_interface::SegmentTree;
 
 mod apply_events;
@@ -139,7 +140,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             let right_start = right_range.start;
             if right_start >= self.blue_count {
                 // The right half is empty.
-                node = child_of(node, left_version, 0).expect("populated left child");
+                node = child_of(node, left_version, Left).expect("populated left child");
                 continue;
             }
 
@@ -148,10 +149,10 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             let boundary_leaf = boundary.as_ref().expect("full left half has a boundary leaf");
             let (child_version, side) = if is_ancestor_of_block(boundary_leaf) {
                 last_ancestor = Some(boundary_index);
-                (right_version, 1)
+                (right_version, Right)
             } else {
                 first_non_ancestor = boundary_index;
-                (left_version, 0)
+                (left_version, Left)
             };
             node = child_of(node, child_version, side).expect("populated child at an inner split");
         }
@@ -223,8 +224,8 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             return r;
         }
         // Later leaves must not inherit votes from events before their insertion.
-        let left = self.add(child_of(r, lv, 0), delta).map(|c| c.version);
-        let right = self.add(child_of(r, rv, 1), delta).map(|c| c.version);
+        let left = self.add(child_of(r, lv, Left), delta).map(|c| c.version);
+        let right = self.add(child_of(r, rv, Right), delta).map(|c| c.version);
         self.edit(r, move |n| {
             let NodeRecord::Internal { pending_addition, left_version, right_version, .. } = n else {
                 unreachable!("internal node expected")
@@ -244,7 +245,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             }
             _ => unreachable!("internal node expected"),
         };
-        let minimum = min_opt(self.minimum_of(child_of(r, lv, 0)), self.minimum_of(child_of(r, rv, 1)));
+        let minimum = min_opt(self.minimum_of(child_of(r, lv, Left)), self.minimum_of(child_of(r, rv, Right)));
         self.edit(r, move |n| {
             let NodeRecord::Internal { minimum: m, .. } = n else { unreachable!("internal node expected") };
             *m = minimum;
@@ -272,8 +273,8 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             unreachable!("partially covered node must be internal");
         };
         let (left_range, right_range) = split_range(&covered);
-        let mut left = child_of(node, left_version, 0);
-        let mut right = child_of(node, right_version, 1);
+        let mut left = child_of(node, left_version, Left);
+        let mut right = child_of(node, right_version, Right);
         if !ranges_are_disjoint(&left_range, range) {
             left = self.range_add_ref(left, range, delta);
         }
@@ -304,8 +305,8 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             unreachable!("internal node expected");
         };
         let (left_range, right_range) = split_range(&covered);
-        let mut left = child_of(node, left_version, 0);
-        let mut right = child_of(node, right_version, 1);
+        let mut left = child_of(node, left_version, Left);
+        let mut right = child_of(node, right_version, Right);
         if left_range.contains(&hole) {
             left = self.visit_holes(left, holes, delta, cursor);
         }
@@ -341,10 +342,10 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             NodeRecord::Internal { left_version, right_version, .. } => {
                 let (left_range, right_range) = split_range(&covered);
                 if !ranges_are_disjoint(&left_range, range) {
-                    self.scan_ref(child_of(node, left_version, 0), range, f);
+                    self.scan_ref(child_of(node, left_version, Left), range, f);
                 }
                 if !ranges_are_disjoint(&right_range, range) {
-                    self.scan_ref(child_of(node, right_version, 1), range, f);
+                    self.scan_ref(child_of(node, right_version, Right), range, f);
                 }
             }
         }
@@ -361,7 +362,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             }
             let next = match self.load(r) {
                 NodeRecord::Internal { left_version, right_version, .. } => {
-                    child_of(r, right_version, 1).or_else(|| child_of(r, left_version, 0))
+                    child_of(r, right_version, Right).or_else(|| child_of(r, left_version, Left))
                 }
                 _ => unreachable!("internal node expected"),
             };
@@ -422,19 +423,15 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> UmcTree<'a, T, S, 
             NodeRecord::Internal { left_version, right_version, .. } => (left_version, right_version),
             _ => unreachable!("internal node expected"),
         };
-        let (left_side, child) = if left_range.contains(&i) {
-            (true, self.insert_leaf(child_of(r, lv, 0), h - 1, 2 * j, i, value))
-        } else {
-            (false, self.insert_leaf(child_of(r, rv, 1), h - 1, 2 * j + 1, i, value))
-        };
+        let (side, version) = if left_range.contains(&i) { (Left, lv) } else { (Right, rv) };
+        let child = self.insert_leaf(child_of(r, version, side), h - 1, side.position(j), i, value);
         let is_boundary = i == left_range.end - 1;
         let child_version = child.version;
         let r = self.edit(r, move |n| {
             let NodeRecord::Internal { boundary, left_version, right_version, .. } = n else { unreachable!("internal node expected") };
-            if left_side {
-                *left_version = Some(child_version);
-            } else {
-                *right_version = Some(child_version);
+            match side {
+                Left => *left_version = Some(child_version),
+                Right => *right_version = Some(child_version),
             }
             if is_boundary {
                 *boundary = Some(value.clone());

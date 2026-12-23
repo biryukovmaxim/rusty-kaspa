@@ -103,10 +103,25 @@ pub(super) fn split_range(range: &Range<u64>) -> (Range<u64>, Range<u64>) {
     (range.start..midpoint, midpoint..range.end)
 }
 
-/// Child of an internal `parent` on `side` (0 = left, 1 = right), or `None` when absent.
+#[derive(Clone, Copy)]
+pub(super) enum ChildSide {
+    Left,
+    Right,
+}
+
+impl ChildSide {
+    pub(super) fn position(self, parent_position: u64) -> u64 {
+        match self {
+            Self::Left => 2 * parent_position,
+            Self::Right => 2 * parent_position + 1,
+        }
+    }
+}
+
+/// Return the requested child of an internal node, or `None` if absent.
 #[inline]
-pub(crate) fn child_of(parent: NodeRef, version: Option<u64>, side: u64) -> Option<NodeRef> {
-    version.map(|version| NodeRef { version, h: parent.h - 1, j: parent.j * 2 + side })
+pub(super) fn child_of(parent: NodeRef, version: Option<u64>, side: ChildSide) -> Option<NodeRef> {
+    version.map(|version| NodeRef { version, h: parent.h - 1, j: side.position(parent.j) })
 }
 
 /// Minimum of two optional scores, where `None` is +infinity.
@@ -141,8 +156,8 @@ pub fn collect_scores<T: Clone, S: Score>(
             NodeRecord::Leaf { minimum, value } => out.push(LeafScore { value, score: minimum + carry }),
             NodeRecord::Internal { pending_addition, left_version, right_version, .. } => {
                 let carry = carry + pending_addition;
-                visit(load, child_of(r, left_version, 0), carry, out)?;
-                visit(load, child_of(r, right_version, 1), carry, out)?;
+                visit(load, child_of(r, left_version, ChildSide::Left), carry, out)?;
+                visit(load, child_of(r, right_version, ChildSide::Right), carry, out)?;
             }
         }
         Ok(())
