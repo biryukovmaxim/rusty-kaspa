@@ -192,8 +192,8 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for CachedUm
     }
 
     #[cfg(test)]
-    fn allocate_version_id(&self) -> StoreResult<u64> {
-        self.db.allocate_version_id()
+    fn force_allocate_version_id(&self) -> StoreResult<u64> {
+        self.db.force_allocate_version_id()
     }
 
     fn commit_version(&self, k: KType, published: PublishedVersion<T, S>) -> StoreResult<u64> {

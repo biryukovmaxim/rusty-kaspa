@@ -26,7 +26,7 @@ fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
 
 /// Open a builder at a freshly allocated unanchored id.
 fn begin_fresh<'a, St: UmcTreeStore<u64, i64>>(store: &'a St, k: KType, extends: Option<u64>) -> UmcTree<'a, u64, i64, St> {
-    let output_version = store.allocate_version_id().unwrap();
+    let output_version = store.force_allocate_version_id().unwrap();
     UmcTree::open(store, k, TreeVersionIds { inherited_version: extends, output_version })
 }
 
@@ -896,7 +896,7 @@ fn apply_events_matches_individual_votes() {
 fn signed_work_scores_negate_end_to_end() {
     let work = |n: u64| SignedWork::from(Uint192::from_u64(n));
     let store = TestMemoryUmcTreeStore::<u64, SignedWork>::new();
-    let output_version = store.allocate_version_id().unwrap();
+    let output_version = store.force_allocate_version_id().unwrap();
     let mut b = UmcTree::open(&store, 1, TreeVersionIds { inherited_version: None, output_version });
     b.apply_vote(Arrival { block: 0, blue: true, work: work(7) }, &chain_ancestry);
     b.apply_vote(Arrival { block: 1, blue: true, work: work(3) }, &chain_ancestry);

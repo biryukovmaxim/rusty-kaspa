@@ -146,7 +146,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
     }
 
     #[cfg(test)]
-    fn allocate_version_id(&self) -> StoreResult<u64> {
+    fn force_allocate_version_id(&self) -> StoreResult<u64> {
         let version = self.anchors.reserve()?;
         let mut batch = WriteBatch::default();
         self.anchors.stage_id_marker_write(&mut BatchDbWriter::new(&mut batch), version)?;

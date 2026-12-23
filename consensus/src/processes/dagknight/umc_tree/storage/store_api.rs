@@ -85,9 +85,9 @@ pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64>;
 
-    /// Reserve the next id off the store's id space and mark it, for an unanchored state.
+    /// Reserve an ID for a test version. Database-backed stores persist its marker immediately.
     #[cfg(test)]
-    fn allocate_version_id(&self) -> StoreResult<u64>;
+    fn force_allocate_version_id(&self) -> StoreResult<u64>;
 
     /// Commit `version` together with the writes already staged in `batch`, and
     /// return the version id it published at. A store over a database commits

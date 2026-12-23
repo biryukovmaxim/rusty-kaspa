@@ -63,7 +63,7 @@ fn tree_vote_matches_a_from_scratch_replay_of_the_zone_events() {
 
     let store = TestMemoryUmcTreeStore::<Hash, SignedWork>::new();
     let probe = fixture.ancestry_probe();
-    let output_version = store.allocate_version_id().unwrap();
+    let output_version = store.force_allocate_version_id().unwrap();
     let mut builder = store.open_tree(fixture.k, TreeVersionIds { inherited_version: None, output_version });
     assert!(builder.apply_events(fixture.zone_events(), deficit, &probe).accepted, "the replayed zone qualifies at the deficit");
     let minimum = builder.minimum_score().expect("the replayed zone has leaves");

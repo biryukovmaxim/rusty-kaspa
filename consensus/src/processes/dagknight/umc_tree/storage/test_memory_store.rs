@@ -88,7 +88,7 @@ impl<T: Clone, S: Score> UmcTreeStore<T, S> for TestMemoryUmcTreeStore<T, S> {
         Ok(version)
     }
 
-    fn allocate_version_id(&self) -> StoreResult<u64> {
+    fn force_allocate_version_id(&self) -> StoreResult<u64> {
         Ok(self.next_id())
     }
 

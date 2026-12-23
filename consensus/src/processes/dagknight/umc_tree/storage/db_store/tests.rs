@@ -54,7 +54,7 @@ fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
 #[test]
 fn put_get_roundtrip() {
     let (_lt, store) = make_store();
-    let version = store.allocate_version_id().unwrap();
+    let version = store.force_allocate_version_id().unwrap();
     assert_eq!(version, 0, "the first allocation takes the first id");
     assert_eq!(store.commit_version(0, sample_version(version, 42)).unwrap(), version);
 
@@ -73,9 +73,9 @@ fn put_get_roundtrip() {
 #[test]
 fn older_versions_stay_readable() {
     let (_lt, store) = make_store();
-    let first = store.allocate_version_id().unwrap();
+    let first = store.force_allocate_version_id().unwrap();
     store.commit_version(0, sample_version(first, 10)).unwrap();
-    let second = store.allocate_version_id().unwrap();
+    let second = store.force_allocate_version_id().unwrap();
     store.commit_version(0, sample_version(second, 11)).unwrap();
     assert_eq!(second, first + 1, "allocations take consecutive ids off the shared space");
 
@@ -89,9 +89,9 @@ fn older_versions_stay_readable() {
 #[test]
 fn per_k_isolation() {
     let (_lt, store) = make_store();
-    let v0 = store.allocate_version_id().unwrap();
+    let v0 = store.force_allocate_version_id().unwrap();
     store.commit_version(0, sample_version(v0, 100)).unwrap();
-    let v1 = store.allocate_version_id().unwrap();
+    let v1 = store.force_allocate_version_id().unwrap();
     store.commit_version(1, sample_version(v1, 200)).unwrap();
 
     let r0 = store.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().unwrap();
@@ -114,7 +114,7 @@ fn allocated_id_publish_resumes_from_markers() {
     for pov in 0..5u64 {
         store.register_version(anchor_key(AnchorInput { root: 1, pov, k: 0 })).unwrap();
     }
-    let version = store.allocate_version_id().unwrap();
+    let version = store.force_allocate_version_id().unwrap();
     assert_eq!(version, 5);
     assert_eq!(store.commit_version(0, sample_version(version, 1)).unwrap(), version);
 
@@ -140,7 +140,7 @@ fn allocated_id_publish_resumes_from_markers() {
 #[test]
 fn decode_error_carries_key_context() {
     let (_lt, store) = make_store();
-    let version = store.allocate_version_id().unwrap();
+    let version = store.force_allocate_version_id().unwrap();
     store.commit_version(0, sample_version(version, 42)).unwrap();
     // Corrupt the leaf record value of (k 0, h 0, j 0, version 0) with an
     // invalid kind byte.
@@ -290,9 +290,9 @@ fn prune_version_deletes_records_and_metadata() {
 fn prune_version_spares_another_k() {
     let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     let store = Store::new(db.clone(), version_map(db.clone(), 0));
-    let v0 = store.allocate_version_id().unwrap();
+    let v0 = store.force_allocate_version_id().unwrap();
     store.commit_version(0, sample_version(v0, 100)).unwrap();
-    let v1 = store.allocate_version_id().unwrap();
+    let v1 = store.force_allocate_version_id().unwrap();
     store.commit_version(1, sample_version(v1, 200)).unwrap();
     let before = tree_counts(&db);
 

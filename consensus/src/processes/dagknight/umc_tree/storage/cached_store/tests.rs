@@ -31,7 +31,7 @@ fn facade(db: Arc<DB>, nodes: usize, metadata: usize, anchors: usize) -> Facade 
 
 /// Open a builder at a freshly allocated unanchored id.
 fn begin_fresh<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, extends: Option<u64>) -> UmcTree<'_, u64, i64, St> {
-    let output_version = store.allocate_version_id().unwrap();
+    let output_version = store.force_allocate_version_id().unwrap();
     UmcTree::open(store, k, TreeVersionIds { inherited_version: extends, output_version })
 }
 
@@ -123,7 +123,7 @@ fn commit_version_with_batch_is_atomic() {
 
     let mut batch = WriteBatch::default();
     batch.put(&staged, [1u8; 2]);
-    let version = stores.allocate_version_id().unwrap();
+    let version = stores.force_allocate_version_id().unwrap();
     assert_eq!(stores.commit_version_with_batch(0, leaf_state(version, 3), &mut batch).unwrap(), version);
     assert_eq!(db.get(&staged).unwrap().unwrap(), [1u8; 2], "the staged write committed with the state");
     assert_eq!(stores.scores(0, version).unwrap(), leaf_scores(&[(3, 0)]));

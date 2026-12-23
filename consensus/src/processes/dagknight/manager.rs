@@ -1687,7 +1687,7 @@ mod tests {
             unimplemented!()
         }
 
-        fn allocate_version_id(&self) -> StoreResult<u64> {
+        fn force_allocate_version_id(&self) -> StoreResult<u64> {
             unimplemented!()
         }
 
