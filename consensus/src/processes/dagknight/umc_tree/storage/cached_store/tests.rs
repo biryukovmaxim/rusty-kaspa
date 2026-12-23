@@ -496,22 +496,22 @@ fn anchor_cache_write_through_then_db_fallback() {
         versions.push(register(&stores, 0, key.clone()).unwrap());
     }
     assert_eq!(
-        keys.iter().filter(|key| stores.db.anchors.is_cached(key)).count(),
+        keys.iter().filter(|key| stores.db.version_map.is_cached(key)).count(),
         2,
         "published anchors enter the cache, which never exceeds its capacity"
     );
     for (key, &version) in keys.iter().zip(&versions) {
         assert_eq!(stores.registered_version_id(key).unwrap(), Some(version));
     }
-    let (evicted, &evicted_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.anchors.is_cached(key)).unwrap();
+    let (evicted, &evicted_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.version_map.is_cached(key)).unwrap();
     assert_eq!(stores.registered_version_id(evicted).unwrap(), Some(evicted_version), "served by the DB");
-    assert!(stores.db.anchors.is_cached(evicted), "a read refills the cache");
+    assert!(stores.db.version_map.is_cached(evicted), "a read refills the cache");
 
     let resumed = stores.registered_version_id(&keys[0]).unwrap().unwrap();
     let continued = publish_leaves(&stores, 0, Some(resumed), 10, 10);
     assert_eq!(stores.scores(0, continued).unwrap(), leaf_scores(&[(0, 0), (10, 0)]));
 
-    let (uncached, &uncached_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.anchors.is_cached(key)).unwrap();
+    let (uncached, &uncached_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.version_map.is_cached(key)).unwrap();
     let error = register(&stores, 0, uncached.clone()).unwrap_err();
     assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
     assert_eq!(stores.registered_version_id(uncached).unwrap(), Some(uncached_version));
@@ -637,7 +637,7 @@ fn forget_versions_with_nothing_keeps_the_caches() {
         stores.caches.lock().versions.get(&VersionKey::new(stores.db.version_prefix, v0, 0)).is_some(),
         "the metadata cache stands"
     );
-    assert!(stores.db.anchors.is_cached(&key), "the version map's cache stands");
+    assert!(stores.db.version_map.is_cached(&key), "the version map's cache stands");
 }
 
 /// `forget_versions` drops the pruned versions from both facade caches:
@@ -715,9 +715,9 @@ fn read_state(tree: &Facade, k: KType, id: u64) -> StateSnapshot {
 #[test]
 fn pruned_conflict_reclaims_every_namespace() {
     let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-    let anchors = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
-    let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), anchors.clone()));
-    let tree = Arc::new(Facade::new(db.clone(), anchors, TreeCacheCapacities { nodes: 100, metadata: 100 }));
+    let version_map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+    let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), version_map.clone()));
+    let tree = Arc::new(Facade::new(db.clone(), version_map, TreeCacheCapacities { nodes: 100, metadata: 100 }));
     let k = 2;
     // Register `key`'s coloring and publish a chained state under the id
     // the registration allocated, exactly as a committed insert does.

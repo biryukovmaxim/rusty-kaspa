@@ -31,7 +31,7 @@ pub struct DbUmcTreeStore<T, S> {
     pub(crate) version_prefix: u8,
     /// Map this store reads registrations from. Two live images over these
     /// namespaces must never both reserve.
-    pub(crate) anchors: VersionMap<ConflictZoneColoringKey>,
+    pub(crate) version_map: VersionMap<ConflictZoneColoringKey>,
     /// Placeholder tying the generic parameters to the store type. Uses a
     /// function pointer so the store owns no `T`/`S`: no drop glue and no
     /// drop-check interaction regardless of the type parameters.
@@ -40,11 +40,11 @@ pub struct DbUmcTreeStore<T, S> {
 
 impl<T, S> DbUmcTreeStore<T, S> {
     /// Store over `db` with the UMC tree's node and version prefixes, reading
-    /// registrations from the shared conflict-zone version map `anchors`.
-    pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>) -> Self {
+    /// registrations from the shared conflict-zone version map `version_map`.
+    pub fn new(db: Arc<DB>, version_map: VersionMap<ConflictZoneColoringKey>) -> Self {
         Self {
             db,
-            anchors,
+            version_map,
             node_prefix: DatabaseStorePrefixes::DagKnightUmcNodes.into(),
             version_prefix: DatabaseStorePrefixes::DagKnightUmcVersions.into(),
             marker: PhantomData,
@@ -54,18 +54,18 @@ impl<T, S> DbUmcTreeStore<T, S> {
     /// Reserve the next id off the shared image, in memory only: nothing is durable
     /// until a batch carrying the id commits.
     pub(crate) fn reserve_id(&self) -> StoreResult<u64> {
-        self.anchors.reserve()
+        self.version_map.reserve()
     }
 
     /// Put the marker of `version` into `batch`: the batch that carries it
     /// makes the id durable.
     pub(crate) fn stage_id_marker_write(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
-        self.anchors.stage_id_marker_write(&mut BatchDbWriter::new(batch), version)
+        self.version_map.stage_id_marker_write(&mut BatchDbWriter::new(batch), version)
     }
 
     /// Delete the marker of `version` into `batch`; an already-absent marker is a no-op.
     pub(crate) fn stage_id_marker_delete(&self, batch: &mut WriteBatch, version: u64) -> StoreResult<()> {
-        self.anchors.stage_id_marker_delete(&mut BatchDbWriter::new(batch), version)
+        self.version_map.stage_id_marker_delete(&mut BatchDbWriter::new(batch), version)
     }
 
     /// Commit `batch`, whoever built it.
@@ -105,7 +105,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for DbUmcTreeStore<T, S> {
     fn registered_version_id(&self, key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
-        self.anchors.get(key)
+        self.version_map.get(key)
     }
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
@@ -134,22 +134,22 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
         // Idempotent at the store level: a key that is already registered
         // answers from the map instead of reserving again.
-        if let Some(version) = self.anchors.get(&key)? {
+        if let Some(version) = self.version_map.get(&key)? {
             return Ok(version);
         }
-        let version = self.anchors.reserve()?;
+        let version = self.version_map.reserve()?;
         let mut batch = WriteBatch::default();
-        self.anchors.stage_registration(&mut BatchDbWriter::new(&mut batch), &key, version)?;
+        self.version_map.stage_registration(&mut BatchDbWriter::new(&mut batch), &key, version)?;
         self.db.write(batch)?;
-        self.anchors.write_through(&key, version);
+        self.version_map.write_through(&key, version);
         Ok(version)
     }
 
     #[cfg(test)]
     fn force_allocate_version_id(&self) -> StoreResult<u64> {
-        let version = self.anchors.reserve()?;
+        let version = self.version_map.reserve()?;
         let mut batch = WriteBatch::default();
-        self.anchors.stage_id_marker_write(&mut BatchDbWriter::new(&mut batch), version)?;
+        self.version_map.stage_id_marker_write(&mut BatchDbWriter::new(&mut batch), version)?;
         self.db.write(batch)?;
         Ok(version)
     }

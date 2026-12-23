@@ -60,10 +60,10 @@ struct Caches<T, S> {
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
     /// Facade over `db` whose caches hold at most the entries of `capacities`,
-    /// reading registrations from `anchors`.
-    pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: TreeCacheCapacities) -> Self {
+    /// reading registrations from `version_map`.
+    pub fn new(db: Arc<DB>, version_map: VersionMap<ConflictZoneColoringKey>, capacities: TreeCacheCapacities) -> Self {
         Self {
-            db: DbUmcTreeStore::new(db.clone(), anchors),
+            db: DbUmcTreeStore::new(db.clone(), version_map),
             caches: Mutex::new(Caches {
                 nodes: VersionCache::new(capacities.nodes),
                 versions: VersionCache::new(capacities.metadata),
@@ -150,7 +150,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> CachedUmcTreeStore<T, S> {
         // The map cache is cleared wholesale rather than per key: it is bounded,
         // over-invalidation is safe, and per-key removal would need to
         // reconstruct key objects the prune scan already discarded.
-        self.db.anchors.clear_entry_cache();
+        self.db.version_map.clear_entry_cache();
     }
 
     /// Cache the node records and metadata after their batch commits.

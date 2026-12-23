@@ -28,7 +28,7 @@ pub struct TestMemoryUmcTreeStore<T, S> {
     /// Published version metadata keyed exactly as the database level keys it.
     versions: Mutex<VersionCache<VersionKey, VersionMetadata>>,
     /// Registered version id of each anchor key.
-    anchors: Mutex<HashMap<ConflictZoneColoringKey, u64>>,
+    version_map: Mutex<HashMap<ConflictZoneColoringKey, u64>>,
 }
 
 impl<T, S> Default for TestMemoryUmcTreeStore<T, S> {
@@ -37,7 +37,7 @@ impl<T, S> Default for TestMemoryUmcTreeStore<T, S> {
             next_version_id: AtomicU64::new(0),
             nodes: Mutex::new(VersionCache::new(usize::MAX)),
             versions: Mutex::new(VersionCache::new(usize::MAX)),
-            anchors: Mutex::new(HashMap::new()),
+            version_map: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -63,7 +63,7 @@ impl<T: Clone, S: Score> TestMemoryUmcTreeStore<T, S> {
 
 impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for TestMemoryUmcTreeStore<T, S> {
     fn registered_version_id(&self, key: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
-        Ok(self.anchors.lock().get(key).copied())
+        Ok(self.version_map.lock().get(key).copied())
     }
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
@@ -79,12 +79,12 @@ impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for TestMemoryUmcTreeStore<T, 
 
 impl<T: Clone, S: Score> UmcTreeStore<T, S> for TestMemoryUmcTreeStore<T, S> {
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
-        let mut anchors = self.anchors.lock();
-        if let Some(&version) = anchors.get(&key) {
+        let mut version_map = self.version_map.lock();
+        if let Some(&version) = version_map.get(&key) {
             return Ok(version);
         }
         let version = self.next_id();
-        anchors.insert(key, version);
+        version_map.insert(key, version);
         Ok(version)
     }
 
