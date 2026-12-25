@@ -7,6 +7,7 @@ use kaspa_consensus_core::KType;
 #[cfg(test)]
 use kaspa_database::prelude::StoreError;
 use kaspa_database::prelude::StoreResult;
+use rocksdb::WriteBatch;
 
 #[cfg(test)]
 use super::records::{LeafScore, collect_scores};
@@ -78,8 +79,8 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     }
 }
 
-/// Write-side contract: atomic publication, and the registration and id
-/// allocation test rigs use.
+/// Write-side contract: atomic publication, alone or joined with a caller's
+/// batch, and the registration and id allocation test rigs use.
 pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     /// Register `key` and return the version id reserved for it: durable once
     /// this returns, and the id a later publish under `key` publishes at. A key
@@ -90,6 +91,16 @@ pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     /// Reserve the next id off the store's id space and mark it, for an unanchored state.
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64>;
+
+    /// Publish `publish` together with the writes staged in `batch`, committing
+    /// the whole batch as one unit, and return the version id it published at.
+    /// The batch is consumed: a store over a database commits everything
+    /// staged in it, while a store without one drops it, so writes staged for
+    /// such a store must be made durable before it is called.
+    fn publish_and_commit(&self, k: KType, publish: PublishedVersion<T, S>, batch: WriteBatch) -> StoreResult<u64> {
+        drop(batch);
+        self.publish(k, publish)
+    }
 
     /// Freeze one immutable version into partition `k` and return the version
     /// id it published at. An id that already names a published state of this

@@ -18,7 +18,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, ReservedId, StoreResult, VersionMap};
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
@@ -71,6 +71,14 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
                 versions: BoundedCache::new(capacities.metadata),
             }),
         }
+    }
+
+    /// Reserve the next id off the shared image, in memory only, for a working
+    /// tree that may never publish. Nothing is durable until a batch carrying
+    /// the id commits, so an id nothing publishes under is handed out again
+    /// after a restart.
+    pub fn reserve_id(&self) -> StoreResult<ReservedId> {
+        self.db.reserve_id()
     }
 
     /// Enter a published state into both caches. Eviction is a pure drop
@@ -134,10 +142,13 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
     }
 
     fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
-        // The database batch first: a failed batch exposes no new state, and a
-        // read that misses the cache before the write-through is answered by
-        // the database.
-        let mut batch = WriteBatch::default();
+        self.publish_and_commit(k, publish, WriteBatch::default())
+    }
+
+    fn publish_and_commit(&self, k: KType, publish: PublishedVersion<T, S>, mut batch: WriteBatch) -> StoreResult<u64> {
+        // One commit for the state and whatever the caller staged with it: a
+        // failed batch exposes none of it, and a read that misses the cache
+        // before the write-through is answered by the database.
         self.db.write_publish(&mut BatchDbWriter::new(&mut batch), k, &publish)?;
         self.db.write(batch)?;
         self.write_through(k, &publish);
@@ -147,9 +158,11 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{ConnBuilder, StoreError, VersionNamespaces};
+    use kaspa_database::prelude::{ConnBuilder, DbKey, StoreError, VersionNamespaces};
 
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
@@ -243,6 +256,40 @@ mod tests {
             assert_eq!(facade.metadata(2, version).unwrap(), memory.metadata(2, version).unwrap());
             assert_eq!(facade.scores(2, version).unwrap(), memory.scores(2, version).unwrap());
         }
+    }
+
+    /// A one-leaf state of value `value`, to publish at `version`.
+    fn leaf_state(version: u64, value: u64) -> PublishedVersion<u64, i64> {
+        let mut records = HashMap::new();
+        records.insert(NodeCoord { h: 0, j: 0 }, NodeRecord::Leaf { minimum: 0, value });
+        PublishedVersion {
+            version,
+            metadata: VersionMetadata { anchor_version: None, root_version: Some(version), root_height: 0, blue_count: 1 },
+            records,
+        }
+    }
+
+    /// A joined publish commits the caller's staged writes with the state, and
+    /// a refused one commits nothing of the batch.
+    #[test]
+    fn publish_and_commit_commits_or_rejects_the_whole_batch() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let staged = DbKey::new(&[0xFE], [7u8; 3]);
+
+        let mut batch = WriteBatch::default();
+        batch.put(&staged, [1u8; 2]);
+        let version = stores.allocate().unwrap();
+        assert_eq!(stores.publish_and_commit(0, leaf_state(version, 3), batch).unwrap(), version);
+        assert_eq!(db.get(&staged).unwrap().unwrap(), [1u8; 2], "the staged write committed with the state");
+        assert_eq!(stores.scores(0, version).unwrap(), leaf_scores(&[(3, 0)]));
+
+        // The same id again: refused, and this time the staged write stays undurable.
+        let mut batch = WriteBatch::default();
+        batch.put(&staged, [9u8; 2]);
+        let error = stores.publish_and_commit(0, leaf_state(version, 4), batch).unwrap_err();
+        assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
+        assert_eq!(db.get(&staged).unwrap().unwrap(), [1u8; 2], "a refused publish commits nothing of the batch");
     }
 
     /// Two trees, one store, no cross-talk: separate leaf sequences, metadata
