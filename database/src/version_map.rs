@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
 use crate::prelude::{BatchDbWriter, Cache, CachePolicy, DB, DbKey, DbWriter, StoreError, StoreResult};
@@ -54,7 +55,7 @@ impl ReservedId {
 /// readable through [`Self::removed`], and the obligation to settle the entry
 /// cache once that batch committed.
 #[must_use]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PruneStaged {
     /// Raw entry keys (namespace byte stripped) and versions the prune removes.
     removed: Vec<(Vec<u8>, u64)>,
@@ -83,6 +84,7 @@ impl PruneStaged {
 /// as its original: one entries namespace, one cache and one id image. Two
 /// independently constructed maps over the same namespaces carry two id images
 /// and can hand out the same id, so share one instance through clones instead.
+/// Registration keeps the id the first registration of a key committed, so a caller that read the key as a miss can never move the entry by registering again.
 ///
 /// Keys that are equal must have equal bytes: the cache identifies a key by
 /// `Hash` and `Eq`, the database by its bytes.
@@ -129,8 +131,8 @@ impl PruneStaged {
 /// ```
 ///
 /// Reclaiming the registrations under a key prefix, once their records are
-/// gone; the receipt settles the cache after the commit, so a read cannot
-/// refill what the prune removed:
+/// gone; settle the entry cache after the commit, so a read cannot refill
+/// what the prune removed:
 ///
 /// ```
 /// use kaspa_database::create_temp_db;
@@ -152,7 +154,7 @@ impl PruneStaged {
 /// let mut batch = WriteBatch::default();
 /// let staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
 /// db.write(batch).unwrap();
-/// map.settle(&staged);
+/// map.settle();
 /// assert_eq!(staged.removed().len(), 1);
 /// assert_eq!(map.get(&prune_me).unwrap(), None);
 /// assert!(map.get(&survivor).unwrap().is_some());
@@ -171,6 +173,8 @@ where
     /// Image of the reserved ids: the next id to hand out, or `UNLOADED` until
     /// the first reservation reads the markers. Shared by every clone.
     counter: Arc<AtomicU64>,
+    /// Serializes registrations so one key keeps the id its first registration committed. Shared by every clone.
+    registering: Arc<Mutex<()>>,
 }
 
 impl<K> VersionMap<K>
@@ -179,7 +183,13 @@ where
 {
     /// Map over `db` under `namespaces`, caching at most `cache_capacity` entries.
     pub fn new(db: Arc<DB>, namespaces: VersionNamespaces, cache_capacity: usize) -> Self {
-        Self { db, namespaces, cache: Cache::new(CachePolicy::Count(cache_capacity)), counter: Arc::new(AtomicU64::new(UNLOADED)) }
+        Self {
+            db,
+            namespaces,
+            cache: Cache::new(CachePolicy::Count(cache_capacity)),
+            counter: Arc::new(AtomicU64::new(UNLOADED)),
+            registering: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Version registered for `key`; `None` when no version claims it. A
@@ -227,9 +237,14 @@ where
         self.mark_into(writer, id)
     }
 
-    /// Register `key` in a batch of the map's own: reserve an id, stage its
-    /// entry and marker, commit, fill the cache, and return the id.
+    /// Register `key` in a batch of the map's own and return the version id: an already-registered key answers its standing id without writing, otherwise reserves an id, stages its entry and marker, commits, fills the cache, and returns the id.
+    ///
+    /// The read and the write sit inside one critical section, so concurrent callers for one key cannot overwrite each other's entry: the first committed entry stands whatever order their earlier reads happened in.
     pub fn register(&self, key: &K) -> StoreResult<u64> {
+        let _registration = self.registering.lock();
+        if let Some(version) = self.get(key)? {
+            return Ok(version);
+        }
         let id = self.reserve()?;
         let mut batch = WriteBatch::default();
         self.register_into(&mut BatchDbWriter::new(&mut batch), key, id)?;
@@ -244,10 +259,16 @@ where
         writer.put(self.marker_key(id.get()), [0u8; 0]).map_err(StoreError::DbError)
     }
 
+    /// Delete the id marker of `version` into `writer`, for an id whose state
+    /// a reclaim removed; an already-absent marker is a no-op.
+    pub fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        writer.delete(self.marker_key(version)).map_err(StoreError::DbError)
+    }
+
     /// Delete every entry whose key starts with `key_prefix`, and the id marker
     /// of each version it held, from `writer`, returning the staged prune.
     /// Nothing becomes visible until the caller's batch commits; settle the
-    /// receipt through [`Self::settle`] once it did.
+    /// entry cache through [`Self::settle`] once it did.
     pub fn prune_prefix_into(&self, writer: &mut impl DbWriter, key_prefix: &[u8]) -> StoreResult<PruneStaged> {
         let mut seek = Vec::with_capacity(1 + key_prefix.len());
         seek.push(self.namespaces.entries);
@@ -279,7 +300,7 @@ where
     /// entry, so a read cannot serve what the prune removed. The cache clear
     /// paired with a prune; settling before the commit lets a read refill the
     /// cache with rows the database still serves.
-    pub fn settle(&self, _: &PruneStaged) {
+    pub fn settle(&self) {
         self.clear_entry_cache();
     }
 
@@ -486,6 +507,19 @@ mod tests {
         assert!(db.get(marker(id.get())).unwrap().is_some(), "the marker committed with the batch");
     }
 
+    /// A second registration for a key already registered answers the standing id: it reserves nothing, marks nothing, and leaves the entry unmoved, so a registration that raced another's commit cannot move the key to an id whose state is still unpublished.
+    #[test]
+    fn register_answers_the_first_registration_of_a_key() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        assert_eq!(register(&db, &map, &key(1)), 0);
+        assert_eq!(map.register(&key(1)).unwrap(), 0, "the second registration answers the standing id");
+        assert_eq!(map.get(&key(1)).unwrap(), Some(0), "the entry never moves");
+        assert!(db.get(marker(0)).unwrap().is_some(), "the first id stays marked");
+        assert_eq!(db.get(marker(1)).unwrap(), None, "the second registration marks nothing");
+        assert_eq!(register(&db, &map, &key(2)), 1, "ids keep increasing past the first");
+    }
+
     /// Clones are one storage: interleaved registrations through an original
     /// and two clones hand out strictly increasing ids with no duplicates, and
     /// every handed-out id is marked.
@@ -529,7 +563,7 @@ mod tests {
     }
 
     /// A marker put rides its batch, marks an id no entry names, and moves the
-    /// durable image past it.
+    /// durable image past it; a marker delete rides its batch the same way.
     #[test]
     fn mark_into_commits_with_its_batch() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -544,6 +578,14 @@ mod tests {
         assert!(db.get(marker(0)).unwrap().is_some_and(|value| value.is_empty()), "the marker committed with the batch");
         assert_eq!(map.get(&key(1)).unwrap(), None, "no entry was written");
         assert_eq!(register(&db, &map, &key(1)), 1, "the next registration continues past the marked id");
+
+        // A map opened later resumes past the marked id, until a batch deletes the marker.
+        let mut batch = WriteBatch::default();
+        map.delete_marker_into(&mut BatchDbWriter::new(&mut batch), 0).unwrap();
+        assert!(db.get(marker(0)).unwrap().is_some(), "nothing is deleted before the batch commits");
+        commit(&db, batch);
+        assert_eq!(db.get(marker(0)).unwrap(), None, "the marker is gone");
+        map.delete_marker_into(&mut BatchDbWriter::new(&mut WriteBatch::default()), 9).unwrap();
     }
 
     /// Eight-byte key `hi << 56 | lo`: keys of different `hi` differ in their
@@ -574,7 +616,7 @@ mod tests {
             [(prefixed(0x01, 0x01).to_vec(), 0), (prefixed(0x01, 0x02).to_vec(), 1)].as_slice(),
             "the prune returns exactly the matching registrations"
         );
-        map.settle(&staged);
+        map.settle();
         for pruned_key in [&prefixed(0x01, 0x01), &prefixed(0x01, 0x02)] {
             assert_eq!(db.get(entry(pruned_key)).unwrap(), None, "a pruned entry is gone");
             assert_eq!(map.get(pruned_key).unwrap(), None, "a pruned key resolves to nothing");
@@ -602,7 +644,7 @@ mod tests {
         let mut batch = WriteBatch::default();
         let staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x07]).unwrap();
         db.write(batch).unwrap();
-        map.settle(&staged);
+        map.settle();
 
         assert!(staged.removed().is_empty(), "a prefix no key starts with removes nothing");
         for survivor in [&prefixed(0x01, 0x01), &prefixed(0x02, 0x01)] {
@@ -625,9 +667,9 @@ mod tests {
             assert_eq!(register(&db, &map, &prefixed(0x02, 0x01)), 1);
             assert_eq!(register(&db, &map, &prefixed(0x02, 0x02)), 2);
             let mut batch = WriteBatch::default();
-            let staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
+            let _staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
             db.write(batch).unwrap();
-            map.settle(&staged);
+            map.settle();
         }
 
         let reopened = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
