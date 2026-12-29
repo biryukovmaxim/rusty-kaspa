@@ -10,8 +10,10 @@ use kaspa_consensus_core::{
     BlockHashSet, BlueWorkType, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashes},
 };
-use kaspa_database::prelude::{StoreError, StoreResultUnitExt};
+use kaspa_database::prelude::{BatchDbWriter, StoreError};
 use kaspa_hashes::Hash;
+use num_traits::Zero;
+use rocksdb::WriteBatch;
 
 use crate::{
     model::{
@@ -26,7 +28,12 @@ use crate::{
         },
     },
     processes::{
-        dagknight::{topology_iterator::TopologyIterator, umc_voting::ColoringReader},
+        dagknight::{
+            AncestryProbe, AppendableSegmentTreeApi, Arrival, OpenTree, TreeBuilder,
+            topology_iterator::TopologyIterator,
+            umc_tree::{PublishedVersion, UmcTreeStore, UmcTreeStores},
+            umc_voting::{ColoringReader, ForeignRedsSubgroup, SignedWork, foreign_reds, merged_blues},
+        },
         difficulty::calc_work,
         ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
@@ -79,6 +86,7 @@ pub struct ConflictZoneManager<
     O: HeaderStoreReader,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
+    U: UmcTreeStore<Hash, SignedWork> + Send + Sync = UmcTreeStores<Hash, SignedWork>,
 > {
     k: KType,
     root: Hash,
@@ -87,6 +95,9 @@ pub struct ConflictZoneManager<
     headers_store: Arc<O>,
     relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
     reachability_service: MTReachabilityService<R>,
+    /// UMC tree store every committed coloring's state publishes through. Free
+    /// search registers colorings only and holds none.
+    tree_store: Option<Arc<U>>,
 }
 
 impl<
@@ -94,7 +105,8 @@ impl<
     O: HeaderStoreReader,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> ConflictZoneManager<C, O, D, R>
+    U: UmcTreeStore<Hash, SignedWork> + Send + Sync,
+> ConflictZoneManager<C, O, D, R, U>
 {
     pub fn new(
         k: KType,
@@ -103,8 +115,18 @@ impl<
         headers_store: Arc<O>,
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
+        tree_store: Arc<U>,
     ) -> Self {
-        Self { k, root, free_search: false, coloring_store, headers_store, reachability_service, relations_store }
+        Self {
+            k,
+            root,
+            free_search: false,
+            coloring_store,
+            headers_store,
+            reachability_service,
+            relations_store,
+            tree_store: Some(tree_store),
+        }
     }
 
     pub fn with_free_search(
@@ -116,7 +138,7 @@ impl<
         reachability_service: MTReachabilityService<R>,
         free_search: bool,
     ) -> Self {
-        Self { k, root, free_search, coloring_store, headers_store, reachability_service, relations_store }
+        Self { k, root, free_search, coloring_store, headers_store, reachability_service, relations_store, tree_store: None }
     }
 
     pub fn has(&self, pov_hash: Hash) -> bool {
@@ -125,10 +147,57 @@ impl<
         self.coloring_store.has(key).unwrap()
     }
 
+    /// Commit the coloring of an uncolored block, allocating the conflict's
+    /// version id at this evaluation point. The store refuses a key that already has data.
+    ///
+    /// A committed manager publishes the block's UMC state under the same id
+    /// in the same batch, so a colored block always has its state.
+    /// A failed commit propagates: the coloring read cache takes the entry when it is staged.
     pub fn insert(&self, pov_hash: Hash, coloring: Arc<ColoringData>) -> Result<(), StoreError> {
         let key = self.get_key(pov_hash);
+        let version = self.coloring_store.allocate_version()?;
+        match &self.tree_store {
+            Some(tree) => {
+                let state = self.state_of(pov_hash, &coloring, version.get(), tree.as_ref());
+                let mut batch = WriteBatch::default();
+                self.coloring_store.insert_into(&mut BatchDbWriter::new(&mut batch), key, coloring, version)?;
+                tree.publish_and_commit(self.k, state, batch)?;
+                Ok(())
+            }
+            None => self.coloring_store.insert(key, coloring, version),
+        }
+    }
 
-        self.coloring_store.insert(key, coloring)
+    /// The UMC state of a freshly colored block, to publish at `version`: the
+    /// selected parent's published state extended by the coloring's merged
+    /// blues, the block itself, and the reds of the other subgroups.
+    ///
+    /// The root's selected parent (ORIGIN) is never registered, so the root's
+    /// state starts from scratch. The fill colors bottom-up, so every other
+    /// selected parent is colored, and its state published, before its
+    /// dependents.
+    fn state_of(&self, pov_hash: Hash, coloring: &ColoringData, version: u64, tree: &U) -> PublishedVersion<Hash, SignedWork> {
+        let extends = tree.resolve_anchor(&self.get_key(coloring.selected_anchor)).expect("anchor resolution failed");
+        let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
+        let mut builder = TreeBuilder::begin(tree, self.k, OpenTree { extends, publishes_at: version }, is_ancestor);
+        builder.apply_delta(self.state_arrivals(pov_hash, coloring), SignedWork::zero());
+        builder.finish()
+    }
+
+    /// The arrivals that turn the selected parent's state into `pov_hash`'s:
+    /// the coloring's merged blues beyond the selected parent, the block
+    /// itself, and the reds of the subgroups the block does not belong to.
+    fn state_arrivals(&self, pov_hash: Hash, coloring: &ColoringData) -> Vec<Arrival<Hash, SignedWork>> {
+        let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
+        let mut arrivals: Vec<Arrival<Hash, SignedWork>> = merged_blues(coloring, &work).collect();
+        arrivals.push(Arrival { block: pov_hash, blue: true, work: work(pov_hash) });
+        arrivals.extend(foreign_reds(
+            coloring,
+            ForeignRedsSubgroup { subgroup_block: pov_hash, conflict_genesis: self.root },
+            &self.reachability_service,
+            &work,
+        ));
+        arrivals
     }
 
     fn get_key(&self, pov_hash: Hash) -> ConflictZoneColoringKey {
@@ -501,7 +570,6 @@ impl<
                     cg_work, // Historical max work: the max work of any single block in the inclusive past of the current block. Set using max(own_work, max_past_work)
                 )),
             )
-            .idempotent()
             .unwrap();
         }
     }
@@ -596,7 +664,7 @@ impl<
 
                 let current_gd = self.find_selected_anchor(parents, self.k, nca, Some(current_hash));
 
-                self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
+                self.insert(current_hash, Arc::new(current_gd)).unwrap();
             });
 
         // Opportunistically cleanup unused locks after zone fill
@@ -652,7 +720,8 @@ impl<
     O: HeaderStoreReader,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> ColoringReader for ConflictZoneManager<C, O, D, R>
+    U: UmcTreeStore<Hash, SignedWork> + Send + Sync,
+> ColoringReader for ConflictZoneManager<C, O, D, R, U>
 {
     fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData> {
         self.get_data(hash).expect("zone coloring data missing for a chain block that was filled")
@@ -663,15 +732,24 @@ impl<
 #[allow(clippy::arc_with_non_send_sync)]
 mod tests {
     use super::*;
+    use crate::model::stores::conflict_zone_coloring::DbConflictZoneColoringStore;
     use crate::model::stores::{
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
+    use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
+    use crate::processes::dagknight::umc_tree::{
+        LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores, VersionMetadata,
+    };
+    use crate::processes::dagknight::umc_voting::SignedWork;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use itertools::Itertools;
     use kaspa_consensus_core::blockhash::{BlockHashExtensions, ORIGIN};
     use kaspa_consensus_core::header::Header;
+    use kaspa_database::prelude::{CachePolicy, DB, StoreResult};
+    use kaspa_database::utils::DbLifetime;
     use kaspa_math::Uint192;
+    use num_traits::Zero;
     use parking_lot::RwLock;
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -846,6 +924,7 @@ mod tests {
                 (hash_e, vec![hash_c]),
                 (hash_y, vec![hash_z]),
                 (hash_x, vec![hash_y, hash_g]),
+                (hash_g, vec![hash_c]),
                 (hash_f, vec![hash_d, hash_e]),
                 (hash_w, vec![hash_x, hash_e]),
             ] {
@@ -859,6 +938,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), hash_a);
 
         // Create both managers sharing the same stores
+        let tree_store = bare_tree();
         let manager_committed = ConflictZoneManager::new(
             0,
             hash_a,
@@ -866,9 +946,10 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            tree_store.clone(),
         );
 
-        let manager_free = ConflictZoneManager::with_free_search(
+        let manager_free: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             0,
             hash_a,
             coloring_store.clone(),
@@ -997,6 +1078,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), hash_a);
 
         // Create committed manager (free_search = false)
+        let tree_store = bare_tree();
         let manager_committed = ConflictZoneManager::new(
             0,
             hash_a,
@@ -1004,10 +1086,11 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            tree_store.clone(),
         );
 
         // Create free search manager (free_search = true)
-        let manager_free = ConflictZoneManager::with_free_search(
+        let manager_free: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             0,
             hash_a,
             coloring_store,
@@ -1118,6 +1201,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[c]);
@@ -1224,8 +1308,16 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
-        let czm =
-            ConflictZoneManager::new(1, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
+        let tree_store = bare_tree();
+        let czm = ConflictZoneManager::new(
+            1,
+            conflict_genesis,
+            coloring_store,
+            headers_store.clone(),
+            fir_relations,
+            reachability_service,
+            tree_store,
+        );
 
         println!("lkt before fill: {:?}", czm.find_last_known_tips(&tips).0);
         czm.fill_zone_data(&tips);
@@ -1326,8 +1418,16 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
-        let czm =
-            ConflictZoneManager::new(5, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
+        let tree_store = bare_tree();
+        let czm = ConflictZoneManager::new(
+            5,
+            conflict_genesis,
+            coloring_store,
+            headers_store.clone(),
+            fir_relations,
+            reachability_service,
+            tree_store,
+        );
 
         // The captured last-known tips; their LCA is the conflict genesis
         let lkt_tips: Vec<Hash> = [
@@ -1399,7 +1499,8 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
 
-        let czm = ConflictZoneManager::new(0, r, coloring_store, headers_store, relations_service, reachability_service);
+        let tree_store = bare_tree();
+        let czm = ConflictZoneManager::new(0, r, coloring_store, headers_store, relations_service, reachability_service, tree_store);
 
         // One fill over all tips colors both sides (an NCA-scoped fill would have left
         // the other side's blocks uncolored).
@@ -1420,8 +1521,9 @@ mod tests {
         O: HeaderStoreReader,
         D: RelationsStoreReader + Clone,
         R: ReachabilityStoreReader + Clone,
+        U: UmcTreeStore<Hash, SignedWork> + Send + Sync,
     >(
-        czm: &ConflictZoneManager<C, O, D, R>,
+        czm: &ConflictZoneManager<C, O, D, R, U>,
         lkt_tips: &[Hash],
         zone_tips: &[Hash],
     ) -> (Vec<Hash>, Vec<Hash>) {
@@ -1481,6 +1583,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
 
@@ -1579,7 +1682,7 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), root);
 
-        let manager = ConflictZoneManager::with_free_search(
+        let manager: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             K,
             root,
             coloring_store,
@@ -1808,6 +1911,7 @@ mod tests {
             headers_store,
             relations_service,
             reachability_service,
+            bare_tree(),
         );
 
         // D(2) = {3, 4, 6}; q = 1 keeps only the top by descending T = {6}.
@@ -1906,7 +2010,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-        let manager = ConflictZoneManager::with_free_search(
+        let manager: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             K,
             r,
             coloring_store,
@@ -2045,7 +2149,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-        let manager = ConflictZoneManager::with_free_search(
+        let manager: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             K,
             r,
             coloring_store,
@@ -2132,6 +2236,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[x]);
@@ -2230,6 +2335,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[x]);
@@ -2329,6 +2435,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[x]);
@@ -2351,6 +2458,673 @@ mod tests {
             "H's open diamond to X yields m as its top-1 packet: blues [h, m]"
         );
     }
+
+    // States at coloring time: the insert wrapper publishes each colored
+    // block's UMC state under the id the coloring registration allocated, and
+    // init_root publishes the genesis state the same way. The tests observe
+    // the published states through the tree facade only; every expectation is
+    // recomputed from the fixture DAG and the colorings, never from the
+    // state-building path.
+
+    /// A committed manager's tree store over nothing in particular, for tests
+    /// that color blocks but never look at a UMC state.
+    fn bare_tree() -> Arc<MemoryUmcTreeStore<Hash, SignedWork>> {
+        Arc::new(MemoryUmcTreeStore::<Hash, SignedWork>::new())
+    }
+
+    /// The shared-id-image store rig for the state-building tests: one
+    /// temporary database carries the conflict-zone coloring store and the UMC
+    /// tree facade over one cloned version map, so a coloring insert's
+    /// registration is the id the tree resolves and publishes at.
+    struct ZoneStores {
+        /// Shared database handle, for checks that read around the stores' caches.
+        db: Arc<DB>,
+        /// The conflict-zone coloring store over the rig's database.
+        coloring_store: Arc<DbConflictZoneColoringStore>,
+        /// The UMC tree facade over the rig's database.
+        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        /// Keeps the database alive; declared last so it drops after the stores
+        /// that hold database references.
+        _lt: DbLifetime,
+    }
+
+    /// The committed manager under test: DB coloring store and tree facade over
+    /// the rig, memory stores for the DAG sides.
+    type ZoneManager =
+        ConflictZoneManager<DbConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>;
+
+    /// The shared-id-image rig: the coloring store and the tree facade over one temporary database.
+    fn zone_stores() -> ZoneStores {
+        let (_lt, tree_store, coloring_store, db) = test_facade_with_coloring();
+        ZoneStores { db, coloring_store, tree_store, _lt }
+    }
+
+    /// The committed manager under test, over the rig's stores.
+    fn zone_manager(
+        stores: &ZoneStores,
+        k: KType,
+        root: Hash,
+        headers: &Arc<MemoryHeaderStore>,
+        relations_service: FutureIntersectRelations<MemoryRelationsStore, MTReachabilityService<MemoryReachabilityStore>>,
+        reachability_service: MTReachabilityService<MemoryReachabilityStore>,
+    ) -> ZoneManager {
+        ConflictZoneManager::new(
+            k,
+            root,
+            stores.coloring_store.clone(),
+            headers.clone(),
+            relations_service,
+            reachability_service,
+            stores.tree_store.clone(),
+        )
+    }
+
+    /// Inserts headers carrying the same bits for every block, so `calc_work`
+    /// of the bits is one uniform per-block work, with explicit blue work for
+    /// topological and selected-parent ordering.
+    fn insert_weighted_headers(headers: &Arc<MemoryHeaderStore>, blocks: &[(Hash, Vec<Hash>, u64)]) {
+        for (hash, parents, blue_work) in blocks {
+            let mut header = Header::from_precomputed_hash(*hash, parents.clone());
+            header.bits = 0x207fffff;
+            header.blue_work = BlueWorkType::from_u64(*blue_work);
+            headers.insert(Arc::new(header));
+        }
+    }
+
+    /// The oracle-test zone: two chains off the genesis, merged by the tip.
+    struct MergeZone {
+        g: Hash,
+        a: Hash,
+        z: Hash,
+        a1: Hash,
+        z1: Hash,
+        m: Hash,
+    }
+
+    /// Builds the merge zone:
+    ///
+    ///         g
+    ///        / \
+    ///        a   z
+    ///        |   |
+    ///        a1  z1
+    ///         \ /
+    ///          m
+    fn build_merge_zone(
+        reachability: &mut MemoryReachabilityStore,
+        relations: &mut MemoryRelationsStore,
+        headers: &Arc<MemoryHeaderStore>,
+    ) -> MergeZone {
+        let zone =
+            MergeZone { g: 1_u64.into(), a: 2_u64.into(), z: 3_u64.into(), a1: 4_u64.into(), z1: 5_u64.into(), m: 6_u64.into() };
+        {
+            let mut builder = DagBuilder::new(reachability, relations);
+            builder.init();
+            builder.add_block(DagBlock::new(zone.g, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(zone.a, vec![zone.g]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.z, vec![zone.g]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.a1, vec![zone.a]), zone.a);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.z1, vec![zone.z]), zone.z);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.m, vec![zone.a1, zone.z1]), zone.z1);
+        }
+        insert_weighted_headers(
+            headers,
+            &[
+                (zone.g, vec![], 0),
+                (zone.a, vec![zone.g], 1),
+                (zone.z, vec![zone.g], 2),
+                (zone.a1, vec![zone.a], 3),
+                (zone.z1, vec![zone.z], 4),
+                (zone.m, vec![zone.a1, zone.z1], 8),
+            ],
+        );
+        zone
+    }
+
+    /// The zone and the block whose state the oracle recomputes.
+    struct OracleInput {
+        /// The conflict genesis the zone roots at.
+        root: Hash,
+        /// The block whose published state the oracle recomputes.
+        x: Hash,
+    }
+
+    /// The state the insert wrapper must publish for `x`, recomputed from the
+    /// fixture DAG and the manager's colorings without touching the
+    /// state-building path. The leaves are, in arrival order, the merged blues
+    /// and the block of each coloring on `x`'s selected-parent chain from the
+    /// root, starting from the genesis leaf. A leaf's score is the work of its
+    /// blue strict descendants in the state's blue set minus the work of the
+    /// voted reds (each coloring's reds that are not chain descendants of the
+    /// block's own next chain ancestor above the root) that are its strict
+    /// descendants. Every fixture block carries the same header bits, so every
+    /// block's work is `unit_work`.
+    fn oracle_state(
+        manager: &ZoneManager,
+        reachability: &MTReachabilityService<MemoryReachabilityStore>,
+        zone: OracleInput,
+        unit_work: SignedWork,
+    ) -> Vec<LeafScore<Hash, SignedWork>> {
+        let OracleInput { root, x } = zone;
+        // The selected-parent chain from the root down to x: the order the
+        // fill builds the states in.
+        let mut chain = vec![x];
+        let mut current = x;
+        while current != root {
+            current = manager.get_selected_parent(current).unwrap();
+            chain.push(current);
+        }
+        chain.reverse();
+
+        let mut leaves: Vec<Hash> = Vec::new();
+        let mut blue_set: BlockHashSet = BlockHashSet::new();
+        let mut voted_reds: Vec<Hash> = Vec::new();
+        for &block in &chain {
+            let cd = manager.get_data(block).unwrap();
+            if block == root {
+                // The genesis state starts from scratch: its single leaf is
+                // the root itself.
+                leaves.push(root);
+                blue_set.insert(root);
+                continue;
+            }
+            for &blue in cd.blues.iter().skip(1) {
+                leaves.push(blue);
+                blue_set.insert(blue);
+            }
+            leaves.push(block);
+            blue_set.insert(block);
+            // Reds of the block's own subgroup are its grays and never vote.
+            let subgroup_nca = reachability.get_next_chain_ancestor(block, root);
+            let is_gray = |hash: Hash| reachability.is_chain_ancestor_of(subgroup_nca, hash);
+            for &red in cd.reds.iter() {
+                if !is_gray(red) {
+                    voted_reds.push(red);
+                }
+            }
+        }
+
+        let mut scores = Vec::with_capacity(leaves.len());
+        for &leaf in &leaves {
+            let mut score = SignedWork::zero();
+            for &blue in &blue_set {
+                if blue != leaf && reachability.is_dag_ancestor_of(leaf, blue) {
+                    score += unit_work;
+                }
+            }
+            for &red in &voted_reds {
+                if red != leaf && reachability.is_dag_ancestor_of(leaf, red) {
+                    score = score - unit_work;
+                }
+            }
+            scores.push(LeafScore { value: leaf, score });
+        }
+        scores
+    }
+
+    /// Every listed block's id resolves to a published state whose leaves and
+    /// scores equal the recomputed oracle.
+    fn assert_states_match_oracle(
+        manager: &ZoneManager,
+        reachability: &MTReachabilityService<MemoryReachabilityStore>,
+        tree: &UmcTreeStores<Hash, SignedWork>,
+        root: Hash,
+        k: KType,
+        blocks: &[Hash],
+        unit_work: SignedWork,
+    ) {
+        for &block in blocks {
+            let key = ConflictZoneColoringKey::new(root, block, k, false);
+            let version = tree.resolve_anchor(&key).unwrap().unwrap_or_else(|| panic!("block {block:?}'s coloring registered no id"));
+            assert!(tree.metadata(k, version).unwrap().is_some(), "block {block:?} published its state");
+            let expected = oracle_state(manager, reachability, OracleInput { root, x: block }, unit_work);
+            assert_eq!(tree.scores(k, version).unwrap(), expected, "state of block {block:?} at k {k}");
+        }
+    }
+
+    /// Every colored block's id resolves and its published leaf scores equal
+    /// the descendant-work oracle across k in {0, 1, 3}. Kills the index-0
+    /// skip (a duplicated or dropped selected parent shifts the leaf list) and
+    /// any off-by-one in the merged blue set.
+    ///
+    /// At k = 0 and k = 1 both a and a1 land red in m's coloring and both vote
+    /// on the genesis leaf; at k = 3 they both merge blue, so m's state
+    /// carries six leaves with z's branch incomparable to a's and the blue
+    /// arrivals run through the hole-corrected path.
+    #[test]
+    fn test_state_builds_match_descendant_work_oracle_across_k() {
+        for k in [0u16, 1, 3] {
+            let stores = zone_stores();
+            let mut reachability = MemoryReachabilityStore::new();
+            let mut relations = MemoryRelationsStore::new();
+            let headers = Arc::new(MemoryHeaderStore::new());
+            let zone = build_merge_zone(&mut reachability, &mut relations, &headers);
+            let blocks = vec![zone.g, zone.a, zone.z, zone.a1, zone.z1, zone.m];
+            let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+            let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+            let manager = zone_manager(&stores, k, zone.g, &headers, relations_service, reachability_service.clone());
+
+            manager.fill_zone_data(&[zone.m]);
+
+            let unit_work = SignedWork::from(calc_work(0x207fffff));
+            let tree = &stores.tree_store;
+            assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, k, &blocks, unit_work);
+        }
+    }
+
+    /// The reclassification zone: a packet block the chain classifies twice,
+    /// first blue, then red.
+    struct ReclassZone {
+        g: Hash,
+        r: Hash,
+        a: Hash,
+        b: Hash,
+    }
+
+    /// Builds the reclassification zone:
+    ///
+    ///         g
+    ///        / \
+    ///       r   a    (a's parents are g and r; selected parent g)
+    ///           |
+    ///           b    (b's selected parent is a)
+    ///
+    /// r carries no coloring of its own: the chain blocks classify it.
+    fn build_reclass_zone(
+        reachability: &mut MemoryReachabilityStore,
+        relations: &mut MemoryRelationsStore,
+        headers: &Arc<MemoryHeaderStore>,
+    ) -> ReclassZone {
+        let zone = ReclassZone { g: 1_u64.into(), r: 2_u64.into(), a: 3_u64.into(), b: 4_u64.into() };
+        {
+            let mut builder = DagBuilder::new(reachability, relations);
+            builder.init();
+            builder.add_block(DagBlock::new(zone.g, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(zone.r, vec![zone.g]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.a, vec![zone.g, zone.r]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.b, vec![zone.a]), zone.a);
+        }
+        insert_weighted_headers(
+            headers,
+            &[(zone.g, vec![], 0), (zone.r, vec![zone.g], 1), (zone.a, vec![zone.g, zone.r], 2), (zone.b, vec![zone.a], 3)],
+        );
+        zone
+    }
+
+    /// A packet block the chain reclassifies keeps its single leaf: its own red lands on its strict ancestors alone, never on itself, and the leaf keeps the work of its blue future.
+    /// The two classifications are the ones a packet competition hands to two points of view over the same candidates; the colorings here feed them to one chain so one state build answers for both.
+    /// The oracle must agree with the built states: a red never debits the leaf of its own block.
+    #[test]
+    fn test_reclassified_packet_block_never_debits_its_own_leaf() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_reclass_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service.clone());
+
+        manager.init_root();
+        let unit_blue = calc_work(0x207fffff);
+        // a's coloring merges r as its packet winner: r leafs blue.
+        manager
+            .insert(
+                zone.a,
+                Arc::new(ColoringData::new(
+                    3,
+                    unit_blue * 3,
+                    zone.g,
+                    BlockHashes::new(vec![zone.g, zone.r]),
+                    BlockHashes::new(Vec::new()),
+                    unit_blue,
+                )),
+            )
+            .unwrap();
+        // b's coloring drops r from the packet and votes it red: r is no chain
+        // descendant of b's own subgroup, so the red is foreign and votes.
+        manager
+            .insert(
+                zone.b,
+                Arc::new(ColoringData::new(
+                    4,
+                    unit_blue * 4,
+                    zone.a,
+                    BlockHashes::new(vec![zone.a]),
+                    BlockHashes::new(vec![zone.r]),
+                    unit_blue,
+                )),
+            )
+            .unwrap();
+
+        let unit_work = SignedWork::from(unit_blue);
+        let tree = &stores.tree_store;
+        let blocks = vec![zone.g, zone.a, zone.b];
+        assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &blocks, unit_work);
+
+        // Hand-derived state of b: the reclassified leaf keeps the work of its blue future (+1 from a, +1 from b) and pays no red of its own, while its red debits g alone; a keeps b's blue work only.
+        let key = ConflictZoneColoringKey::new(zone.g, zone.b, 0, false);
+        let version = tree.resolve_anchor(&key).unwrap().unwrap();
+        assert_eq!(
+            tree.scores(0, version).unwrap(),
+            vec![
+                LeafScore { value: zone.g, score: SignedWork::from(unit_blue * 2) },
+                LeafScore { value: zone.r, score: SignedWork::from(unit_blue * 2) },
+                LeafScore { value: zone.a, score: unit_work },
+                LeafScore { value: zone.b, score: SignedWork::zero() },
+            ],
+            "state(b): the reclassified leaf keeps its blue future and never pays its own red"
+        );
+    }
+
+    /// The gray-filter zone: the tip merges its own subgroup's branch with the
+    /// other subgroup's chain.
+    struct GrayZone {
+        g: Hash,
+        a: Hash,
+        z: Hash,
+        e2: Hash,
+        z1: Hash,
+        c1: Hash,
+        c3: Hash,
+    }
+
+    /// Builds the gray-filter zone (k = 0):
+    ///
+    ///          g
+    ///         / \
+    ///         a   z
+    ///        / \   \
+    ///       c1  e2  z1     (z1's parents are z and a)
+    ///        \  |  /
+    ///         \ | /
+    ///           c3         (c3's parents are c1, e2 and z1)
+    fn build_gray_zone(
+        reachability: &mut MemoryReachabilityStore,
+        relations: &mut MemoryRelationsStore,
+        headers: &Arc<MemoryHeaderStore>,
+    ) -> GrayZone {
+        let zone = GrayZone {
+            g: 1_u64.into(),
+            a: 2_u64.into(),
+            z: 3_u64.into(),
+            e2: 4_u64.into(),
+            z1: 5_u64.into(),
+            c1: 6_u64.into(),
+            c3: 7_u64.into(),
+        };
+        {
+            let mut builder = DagBuilder::new(reachability, relations);
+            builder.init();
+            builder.add_block(DagBlock::new(zone.g, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(zone.a, vec![zone.g]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.z, vec![zone.g]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.e2, vec![zone.a]), zone.a);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.z1, vec![zone.z, zone.a]), zone.z);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.c1, vec![zone.a]), zone.a);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.c3, vec![zone.c1, zone.e2, zone.z1]), zone.c1);
+        }
+        insert_weighted_headers(
+            headers,
+            &[
+                (zone.g, vec![], 0),
+                (zone.a, vec![zone.g], 1),
+                (zone.e2, vec![zone.a], 2),
+                (zone.z, vec![zone.g], 3),
+                (zone.z1, vec![zone.z, zone.a], 4),
+                (zone.c1, vec![zone.a], 7),
+                (zone.c3, vec![zone.c1, zone.e2, zone.z1], 8),
+            ],
+        );
+        zone
+    }
+
+    /// The gray filter at fill time: a state build votes only the reds that
+    /// are not chain descendants of the block's own next chain ancestor above
+    /// the root. X's own-subgroup reds leave every score untouched, other-subgroup
+    /// reds count. Kills the gray-filter sense (a flipped filter moves e2's
+    /// vote in and z's and z1's out) and the nca source (any other bound
+    /// block, the root or the selected parent included, classifies e2 or z1
+    /// differently).
+    ///
+    /// In c3's coloring e2, z and z1 all land red, each incomparable with the
+    /// selected parent c1. e2 is a chain descendant of a, c3's own next chain
+    /// ancestor above g, so it is gray and must not vote; z and z1 sit on the
+    /// other subgroup and must vote, z on the genesis leaf only, z1 on the
+    /// genesis leaf and a.
+    #[test]
+    fn test_gray_filter_excludes_own_subgroup_reds_at_fill() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_gray_zone(&mut reachability, &mut relations, &headers);
+        let blocks = vec![zone.g, zone.a, zone.z, zone.e2, zone.z1, zone.c1, zone.c3];
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service.clone());
+
+        manager.fill_zone_data(&[zone.c3]);
+
+        let unit_work = SignedWork::from(calc_work(0x207fffff));
+        let tree = &stores.tree_store;
+        assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &blocks, unit_work);
+
+        // The own-subgroup red is nowhere in the merged state: not leafed, and
+        // its work absent from every score.
+        let key = ConflictZoneColoringKey::new(zone.g, zone.c3, 0, false);
+        let version = tree.resolve_anchor(&key).unwrap().unwrap();
+        let leaves: Vec<Hash> = tree.scores(0, version).unwrap().into_iter().map(|leaf| leaf.value).collect();
+        assert_eq!(leaves, vec![zone.g, zone.a, zone.c1, zone.c3], "state(c3)'s leaves are its blue set");
+        assert!(!leaves.contains(&zone.e2), "the own-subgroup red is not leafed");
+    }
+
+    /// A tree store that refuses every publish.
+    struct RefusingTree;
+
+    impl UmcTreeStoreReader<Hash, SignedWork> for RefusingTree {
+        fn resolve_anchor(&self, _anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
+            Ok(None)
+        }
+
+        fn get_node(&self, _k: KType, _node: NodeRef) -> StoreResult<Option<NodeRecord<Hash, SignedWork>>> {
+            Ok(None)
+        }
+
+        fn metadata(&self, _k: KType, _version: u64) -> StoreResult<Option<VersionMetadata>> {
+            Ok(None)
+        }
+    }
+
+    impl UmcTreeStore<Hash, SignedWork> for RefusingTree {
+        fn register_version(&self, _key: ConflictZoneColoringKey) -> StoreResult<u64> {
+            unimplemented!()
+        }
+
+        fn allocate(&self) -> StoreResult<u64> {
+            unimplemented!()
+        }
+
+        fn publish(&self, _k: KType, _publish: PublishedVersion<Hash, SignedWork>) -> StoreResult<u64> {
+            unimplemented!()
+        }
+
+        fn publish_and_commit(&self, _k: KType, _publish: PublishedVersion<Hash, SignedWork>, _batch: WriteBatch) -> StoreResult<u64> {
+            Err(StoreError::KeyAlreadyExists("refused".to_string()))
+        }
+    }
+
+    /// A refused state publish commits no coloring either: the two ride one
+    /// batch, so nothing of a block whose state cannot publish is durable.
+    /// The registering store's read cache already holds the staged coloring; a store over the same database with an empty cache sees neither the coloring nor its registration.
+    #[test]
+    fn test_a_refused_state_publish_commits_no_coloring() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_merge_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = ConflictZoneManager::new(
+            0,
+            zone.g,
+            stores.coloring_store.clone(),
+            headers,
+            relations_service,
+            reachability_service,
+            Arc::new(RefusingTree),
+        );
+
+        let root_coloring = Arc::new(ColoringData::new_with_selected_anchor(ORIGIN, 0));
+        let error = manager.insert(zone.g, root_coloring.clone()).unwrap_err();
+        assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
+        let key = ConflictZoneColoringKey::new(zone.g, zone.g, 0, false);
+        let fresh =
+            DbConflictZoneColoringStore::new(stores.db.clone(), CachePolicy::Count(16), stores.coloring_store.versions().clone());
+        assert!(!fresh.has(key.clone()).unwrap(), "the coloring did not commit");
+        assert!(fresh.get_data(key.clone()).is_err(), "the coloring does not read back");
+        assert_eq!(fresh.versions().get(&key).unwrap(), None, "the registration did not commit");
+
+        // The same insert over a store that publishes lands both.
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_merge_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service);
+        manager.insert(zone.g, root_coloring).unwrap();
+        assert!(manager.has(zone.g));
+        let id = stores.tree_store.resolve_anchor(&key).unwrap().expect("the registration committed with the coloring");
+        assert!(stores.tree_store.metadata(0, id).unwrap().is_some(), "the state committed with the coloring");
+    }
+
+    /// state(g) is the single genesis leaf with score zero, and an init_root
+    /// re-visit burns no id and rebuilds nothing.
+    #[test]
+    fn test_init_root_state_revisit() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let g: Hash = 1_u64.into();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::new(g, vec![ORIGIN]));
+        }
+        insert_weighted_headers(&headers, &[(g, vec![], 0)]);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), g);
+        let manager = zone_manager(&stores, 0, g, &headers, relations_service, reachability_service);
+
+        manager.init_root();
+
+        let key_g = ConflictZoneColoringKey::new(g, g, 0, false);
+        let id_g = stores.tree_store.resolve_anchor(&key_g).unwrap().expect("the genesis coloring registered an id");
+        {
+            let tree = &stores.tree_store;
+            assert_eq!(
+                tree.scores(0, id_g).unwrap(),
+                vec![LeafScore { value: g, score: SignedWork::zero() }],
+                "state(g) is the single genesis leaf at score zero"
+            );
+            assert_eq!(tree.metadata(0, id_g).unwrap().map(|metadata| metadata.blue_count), Some(1), "state(g) carries one leaf");
+        }
+
+        // A re-visit burns no id and rebuilds nothing: `init_root` colors the root once.
+        let probe = stores.coloring_store.allocate_version().unwrap().get();
+        manager.init_root();
+        assert_eq!(stores.coloring_store.allocate_version().unwrap().get(), probe + 1, "a re-visit burns no id");
+        assert_eq!(stores.tree_store.resolve_anchor(&key_g).unwrap(), Some(id_g), "the genesis registration stands");
+    }
+
+    /// The zone for the deepest-chain gray bound: x colors directly above the
+    /// genesis, and its merging parents sit outside the fill so they stay
+    /// uncolored.
+    struct AboveGenesisZone {
+        g: Hash,
+        w: Hash,
+        y: Hash,
+        z: Hash,
+        x: Hash,
+    }
+
+    /// Builds the zone:
+    ///
+    ///     ORIGIN
+    ///     /  \
+    ///     g    w
+    ///     | \  |
+    ///     |  y    (y's parents are w and g; its chain parent is w)
+    ///     | /
+    ///     x       (x's parents are g and y; its chain parent is g)
+    ///
+    /// y and w are not chain descendants of g, so the fill never colors them
+    /// and the genesis is x's only colored parent; x's chain parent is the
+    /// genesis itself.
+    fn build_above_genesis_zone(
+        reachability: &mut MemoryReachabilityStore,
+        relations: &mut MemoryRelationsStore,
+        headers: &Arc<MemoryHeaderStore>,
+    ) -> AboveGenesisZone {
+        let zone = AboveGenesisZone { g: 1_u64.into(), w: 2_u64.into(), y: 3_u64.into(), z: 5_u64.into(), x: 4_u64.into() };
+        {
+            let mut builder = DagBuilder::new(reachability, relations);
+            builder.init();
+            builder.add_block(DagBlock::new(zone.g, vec![ORIGIN]));
+            builder.add_block(DagBlock::new(zone.w, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(zone.z, vec![zone.g]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.y, vec![zone.w, zone.g]), zone.w);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.x, vec![zone.g, zone.y, zone.z]), zone.g);
+        }
+        insert_weighted_headers(
+            headers,
+            &[
+                (zone.g, vec![], 0),
+                (zone.w, vec![], 1),
+                (zone.z, vec![zone.g], 1),
+                (zone.y, vec![zone.w, zone.g], 2),
+                (zone.x, vec![zone.g, zone.y, zone.z], 4),
+            ],
+        );
+        zone
+    }
+
+    /// A block whose chain parent is the conflict genesis is its own gray
+    /// bound: nothing in its past is a chain descendant of it, so every red of
+    /// its coloring votes, and the bound lookup must not be fed the genesis as
+    /// the descendant. Kills the nca-source row (block vs selected parent):
+    /// sourcing the bound from the selected parent queries the genesis against
+    /// itself, which is a bad query, and the build never publishes.
+    #[test]
+    fn test_gray_bound_of_a_block_directly_above_genesis_is_itself() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_above_genesis_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service.clone());
+
+        assert_eq!(
+            reachability_service.get_next_chain_ancestor(zone.x, zone.g),
+            zone.x,
+            "a block directly above the genesis is its own gray bound"
+        );
+
+        manager.fill_zone_data(&[zone.x]);
+
+        let coloring = manager.get_data(zone.x).unwrap();
+        assert!(!coloring.reds.is_empty(), "the fixture must give x reds for the gray bound to matter");
+
+        let unit_work = SignedWork::from(calc_work(0x207fffff));
+        let tree = &stores.tree_store;
+        assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &[zone.g, zone.x], unit_work);
+    }
 }
 
 /// Committed anchor search checked against the written recurrence: a full scan over the
@@ -2370,16 +3144,23 @@ mod tests {
 #[allow(clippy::arc_with_non_send_sync)]
 mod anchor_search_probes {
     use super::*;
+    use crate::model::stores::conflict_zone_coloring::{
+        ConflictZoneColoringStore, ConflictZoneColoringStoreReader, DbConflictZoneColoringStore,
+    };
     use crate::model::stores::{
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
     use crate::processes::dagknight::DagknightCounters;
     use crate::processes::dagknight::protocol::DagknightExecutor;
-    use crate::processes::dagknight::umc_cascade_persistence::MemoryUmcCascadeStore;
+    use crate::processes::dagknight::umc_tree::MemoryUmcTreeStore;
+    use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
+    use kaspa_database::prelude::{DbWriter, ReservedId};
+    use kaspa_database::utils::DbLifetime;
+    use parking_lot::Mutex;
     use parking_lot::RwLock;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -2977,14 +3758,74 @@ mod anchor_search_probes {
     /// Compact bits for work 16400 (exponent 32, mantissa 1023).
     const HUGE: u32 = 0x200003ff;
 
+    /// The node's coloring store: the database store that shares its id image
+    /// with the executor's UMC tree, plus a log of every committed coloring for
+    /// the record checks (the database store has no entry enumeration).
+    struct NodeColoringStore {
+        store: Arc<DbConflictZoneColoringStore>,
+        written: Mutex<Vec<(ConflictZoneColoringKey, Arc<ColoringData>)>>,
+    }
+
+    impl NodeColoringStore {
+        /// A store over `store` whose committed-coloring log starts empty.
+        fn new(store: Arc<DbConflictZoneColoringStore>) -> Self {
+            Self { store, written: Mutex::new(Vec::new()) }
+        }
+
+        /// Every committed coloring the log holds.
+        fn probe_entries(&self) -> Vec<(ConflictZoneColoringKey, Arc<ColoringData>)> {
+            self.written.lock().clone()
+        }
+    }
+
+    impl ConflictZoneColoringStoreReader for NodeColoringStore {
+        fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
+            self.store.get_selected_parent(key)
+        }
+
+        fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
+            self.store.get_data(key)
+        }
+
+        fn has(&self, key: ConflictZoneColoringKey) -> Result<bool, StoreError> {
+            self.store.has(key)
+        }
+    }
+
+    impl ConflictZoneColoringStore for NodeColoringStore {
+        fn allocate_version(&self) -> Result<ReservedId, StoreError> {
+            self.store.allocate_version()
+        }
+
+        fn insert_into(
+            &self,
+            writer: &mut impl DbWriter,
+            key: ConflictZoneColoringKey,
+            data: Arc<ColoringData>,
+            version: ReservedId,
+        ) -> Result<(), StoreError> {
+            self.store.insert_into(writer, key.clone(), data.clone(), version)?;
+            self.written.lock().push((key, data));
+            Ok(())
+        }
+
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.store.commit(batch)
+        }
+
+        fn delete(&self, key: ConflictZoneColoringKey) -> Result<(), StoreError> {
+            self.written.lock().retain(|(k, _)| *k != key);
+            self.store.delete(key)
+        }
+
+        fn delete_rooted_range(&self, batch: &mut WriteBatch, root: Hash) -> Result<u32, StoreError> {
+            self.written.lock().retain(|(k, _)| k.root_hash != root);
+            self.store.delete_rooted_range(batch, root)
+        }
+    }
+
     /// The executor of `dagknight()` over the in-memory stores.
-    type Executor = DagknightExecutor<
-        MemoryConflictZoneColoringStore,
-        MemoryHeaderStore,
-        MemoryRelationsStore,
-        MemoryUmcCascadeStore,
-        MemoryReachabilityStore,
-    >;
+    type Executor = DagknightExecutor<NodeColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>;
 
     /// One stored record, reduced to what the comparisons read.
     #[derive(Debug, PartialEq, Eq)]
@@ -3336,6 +4177,8 @@ mod anchor_search_probes {
         topology: Topology,
         headers: Arc<MemoryHeaderStore>,
         executor: Executor,
+        /// Keeps the executor's UMC tree database alive.
+        _tree_lifetime: DbLifetime,
     }
 
     impl Node {
@@ -3355,16 +4198,17 @@ mod anchor_search_probes {
                 MTReachabilityService::new(reachability.clone()),
             );
             topology_store.insert(h(1), Arc::new(topology.genesis_ghostdag_data())).unwrap();
+            let (tree_lifetime, tree_store, coloring_store, _db) = test_facade_with_coloring();
             let executor = Executor {
                 genesis_hash: h(1),
-                coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
+                coloring_store: Arc::new(NodeColoringStore::new(coloring_store)),
                 headers_store: headers.clone(),
                 reachability_service: MTReachabilityService::new(reachability.clone()),
                 relations_store: relations.clone(),
                 counters: Arc::new(DagknightCounters::new()),
-                umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+                umc_tree_store: tree_store,
             };
-            Self { reachability, relations, topology_store, topology, headers, executor }
+            Self { reachability, relations, topology_store, topology, headers, executor, _tree_lifetime: tree_lifetime }
         }
 
         /// The header blue work of block `i` with `parents`: the blue work of its GHOSTDAG data,
@@ -3497,6 +4341,7 @@ mod anchor_search_probes {
             node.headers.clone(),
             FutureIntersectRelations::new(node.relations.read().clone(), reach.clone(), h(root)),
             reach,
+            Arc::new(MemoryUmcTreeStore::<Hash, SignedWork>::new()),
         );
         let parents: Vec<Hash> = mgr.relations_store.get_parents(h(block)).unwrap().iter().copied().collect();
         // The bound covers the packets, which never hold the target itself.
@@ -3724,6 +4569,8 @@ mod anchor_search_probes {
     //
     // Asserts that `dagknight()` does not halt and that every record the node wrote equals the
     // rule.
+    #[ignore = "40k random DAGs through the node: about an hour in debug. Run manually with \
+    cargo test --release -p kaspa-consensus --lib -- --ignored anchor_search_probes"]
     #[test]
     fn test_random_dags_through_the_node() {
         let mut failures = Vec::new();
