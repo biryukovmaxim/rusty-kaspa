@@ -13,7 +13,7 @@ use crate::{
         stores::{headers::HeaderStoreReader, reachability::ReachabilityStoreReader},
     },
     processes::{
-        dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult},
+        dagknight::umc_voting::{SignedWork, UmcVotingContext},
         difficulty::calc_work,
         ghostdag::ordering::SortableBlock,
     },
@@ -22,7 +22,9 @@ use crate::{
 /// Baseline UMC cascade voter: naive reference implementation of paper Algorithm 6
 /// (work-weighted). Each blue's vote is recomputed from scratch on every call:
 ///
-///   vote(B) = sign(Σ vote(blue ∈ future(B)) - red_work(future(B)) + deficit) * work(B)
+///   `score(B) = sum of blue votes in B's future - red work in B's future + deficit`
+///
+/// The vote is `+work(B)` if the score is nonnegative and `-work(B)` otherwise.
 ///
 /// Grays (red blocks that have the subgroup's next chain ancestor as a chain ancestor)
 /// do not vote.
@@ -35,10 +37,9 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> Baselin
     pub fn new(headers_store: Arc<O>, reachability_service: MTReachabilityService<R>) -> Self {
         Self { headers_store, reachability_service }
     }
-}
 
-impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVoter for BaselineUmcVoter<O, R> {
-    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
+    // TODO: Consider computing the decision directly from descendant work without running the cascade.
+    pub fn vote(&self, ctx: &UmcVotingContext<'_>) -> bool {
         let conflict_genesis = ctx.conflict_genesis;
         let subgroup = ctx.subgroup;
         let virtual_cd = ctx.virtual_cd;
@@ -74,23 +75,18 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         let deficit_work =
             BlueWorkType::from_u64(u64::from(k.isqrt())) * calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
 
-        let voting_blocks = (blues.len() + reds.len()) as u64;
         let is_ancestor = |a: Hash, b: Hash| self.reachability_service.is_dag_ancestor_of(a, b);
-        let helper = BaselineCascadeHelper::new(blues, reds, deficit_work, &is_ancestor, conflict_genesis);
-        let (total_vote, root_minimum) = helper.compute_all_votes();
-
-        VoteResult { root_minimum, accepted: total_vote >= SignedWork::zero(), voting_blocks }
+        let helper = BaselineCascadeHelper::new(blues, reds, deficit_work, &is_ancestor);
+        helper.compute_all_votes()
     }
 }
 
-/// Baseline cascade: iterate blues topologically (tips→past) using a heap of SortableBlock.
-/// vote(B) = sign(Σ vote(blue ∈ future(B)) - red_work(future(B)) + deficit) * work(B)
+/// Process blues from tips to past so each block's descendants vote first.
 struct BaselineCascadeHelper<'a> {
     blues: Vec<(Hash, BlueWorkType, BlueWorkType)>,
     reds: Vec<(Hash, BlueWorkType, BlueWorkType)>,
     deficit: BlueWorkType,
     is_ancestor: &'a dyn Fn(Hash, Hash) -> bool,
-    conflict_genesis: Hash,
 }
 
 impl<'a> BaselineCascadeHelper<'a> {
@@ -99,12 +95,11 @@ impl<'a> BaselineCascadeHelper<'a> {
         reds: Vec<(Hash, BlueWorkType, BlueWorkType)>,
         deficit: BlueWorkType,
         is_ancestor: &'a dyn Fn(Hash, Hash) -> bool,
-        conflict_genesis: Hash,
     ) -> Self {
-        Self { blues, reds, deficit, is_ancestor, conflict_genesis }
+        Self { blues, reds, deficit, is_ancestor }
     }
 
-    fn compute_all_votes(&self) -> (SignedWork, SignedWork) {
+    fn compute_all_votes(&self) -> bool {
         use std::collections::BinaryHeap;
 
         let mut votes: HashMap<Hash, SignedWork> = HashMap::new();
@@ -138,18 +133,14 @@ impl<'a> BaselineCascadeHelper<'a> {
             votes.insert(bh, v);
         }
 
-        let signed_blue_work = votes.values().copied().fold(SignedWork::zero(), |total, vote| total + vote);
-        let red_work: BlueWorkType = self.reds.iter().map(|&(_, work, _)| work).sum();
-        let root_minimum = signed_blue_work + SignedWork::from(self.deficit) - SignedWork::from(red_work);
-
-        (votes[&self.conflict_genesis], root_minimum)
+        votes.values().all(|&vote| vote >= SignedWork::zero())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::BaselineUmcVoter;
-    use crate::processes::dagknight::umc_voting::{UmcVoter, test_fixtures::Fixture};
+    use crate::processes::dagknight::umc_voting::test_fixtures::Fixture;
 
     #[test]
     fn test_baseline_voter_vote() {
@@ -157,10 +148,6 @@ mod tests {
         let voter = BaselineUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone());
         let ctx = fixture.context();
 
-        let result = voter.vote(&ctx);
-
-        assert_eq!(result.root_minimum, fixture.expected_score(), "root minimum mismatch");
-        assert!(result.accepted, "zone should be accepted");
-        assert_eq!(result.voting_blocks, 16, "blues 11, 10, 9, 7, 6, 5, 4, 3, 2 + CG + reds 12..17 (gray red 8 excluded)");
+        assert!(voter.vote(&ctx), "zone should be accepted");
     }
 }
