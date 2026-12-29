@@ -52,7 +52,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> Baselin
         let mut reds = Vec::new();
 
         let mut curr_cd = Arc::new(virtual_cd.clone());
-        while curr_cd.selected_anchor != conflict_genesis {
+        loop {
             for &blue_block in curr_cd.blues.iter() {
                 let blue_work = calc_work(self.headers_store.get_bits(blue_block).unwrap());
                 let header_work = self.headers_store.get_header(blue_block).unwrap().blue_work;
@@ -65,11 +65,12 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> Baselin
                     reds.push((red_block, red_work, header_work));
                 }
             }
+            // The final coloring already includes conflict genesis as its first blue.
+            if curr_cd.selected_anchor == conflict_genesis {
+                break;
+            }
             curr_cd = coloring_reader.get_coloring_data(curr_cd.selected_anchor);
         }
-
-        let cg_block_work = calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
-        blues.push((conflict_genesis, cg_block_work, 0.into()));
 
         // Deficit work = sqrt(k) * conflict_genesis_work
         let deficit_work =
@@ -140,7 +141,7 @@ impl<'a> BaselineCascadeHelper<'a> {
 #[cfg(test)]
 mod tests {
     use super::BaselineUmcVoter;
-    use crate::processes::dagknight::umc_voting::test_fixtures::Fixture;
+    use crate::processes::dagknight::umc_voting::test_fixtures::{Fixture, make_cd};
 
     #[test]
     fn test_baseline_voter_vote() {
@@ -149,5 +150,16 @@ mod tests {
         let ctx = fixture.context();
 
         assert!(voter.vote(&ctx), "zone should be accepted");
+    }
+
+    #[test]
+    fn foreign_red_counts_when_the_virtual_anchor_is_conflict_genesis() {
+        let fixture = Fixture::new();
+        let voter = BaselineUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone());
+        let root = fixture.conflict_genesis;
+        let coloring = make_cd(root, vec![root], vec![12_u64.into()], 1);
+        let mut ctx = fixture.context();
+        ctx.virtual_cd = &coloring;
+        assert!(!voter.vote(&ctx));
     }
 }
