@@ -13,7 +13,7 @@ pub mod rank_search;
 pub mod stores;
 pub mod tie_breaking;
 pub mod topology_iterator;
-#[cfg(test)]
+#[cfg(any(test, feature = "baseline-debugging"))]
 mod umc_baseline;
 pub mod umc_tree;
 pub mod umc_voting;

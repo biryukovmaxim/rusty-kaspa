@@ -227,8 +227,7 @@ impl<
         panic!("")
     }
 
-    /// UMC voting over the UMC tree: the vote resumes the virtual selected
-    /// parent's published state and applies the virtual mergeset over it.
+    /// Apply the virtual mergeset over the selected anchor's published state.
     fn umc_tree_voting(
         &self,
         conflict_genesis: Hash,
@@ -244,7 +243,18 @@ impl<
             umc_deficit_work(k, conflict_genesis, &self.headers_store),
         );
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
-        voter.vote(&ctx)
+        let result = voter.vote(&ctx);
+        #[cfg(feature = "baseline-debugging")]
+        {
+            let baseline = super::umc_baseline::BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone());
+            assert_eq!(
+                result.accepted,
+                baseline.vote(&ctx),
+                "UMC tree and baseline disagree for conflict genesis {conflict_genesis}, subgroup tip {}, k={k}",
+                subgroup[0]
+            );
+        }
+        result
     }
 
     /// Common-reference tiebreaking over the compared sides, spanning ranks m and m+1;

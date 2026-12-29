@@ -1,5 +1,4 @@
-//! The baseline UMC voter: the reference the tree vote is checked against in
-//! tests. It is not wired into the executor.
+//! Reference decision for UMC tests and the optional baseline-debugging check.
 
 use std::{collections::HashMap, sync::Arc};
 
