@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::{fmt, sync::Arc};
 
-use kaspa_consensus_core::{BlockHashMap, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType, blockhash::BlockHashes};
+use kaspa_consensus_core::{BlueWorkType, KType, blockhash::BlockHashes};
 use kaspa_database::prelude::{BatchDbWriter, CachePolicy, CachedDbAccess, DB, VersionMap};
 use kaspa_database::{
     prelude::{DbKey, StoreError},
@@ -21,74 +21,55 @@ use serde::{Deserialize, Serialize};
 /// The per-block POV coloring
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct ColoringData {
+    /// The size of this block's blue set `|Blues_k(x)|`, including x itself; the conflict
+    /// genesis records 1.
     pub blue_score: u64,
+    /// The inclusive color work `W_k(x)`: the total individual work of x's blue set
+    /// `Blues_k(x)`, including `w(x)`; the conflict genesis records `w(root)`. Matches the
+    /// reference record's `score` — deliberately NOT the strict-past convention of
+    /// `GhostdagData.blue_work`.
     pub blue_work: BlueWorkType,
-    pub selected_parent: Hash,
-    pub mergeset_blues: BlockHashes,
-    pub mergeset_reds: BlockHashes,
-    pub blues_anticone_sizes: HashKTypeMap,
+    pub selected_anchor: Hash,
+    /// All blue blocks: the core (anchor + diamond packet).
+    pub blues: BlockHashes,
+    pub reds: BlockHashes,
+    /// The historical max work `H(x)`: the largest individual block work in this block's inclusive
+    /// past within the conflict context. Maintained per block so the guaranteed packet-work bound
+    /// `Δ = q · max H(p)` is a cheap lookup rather than a past scan.
+    pub historical_max_work: BlueWorkType,
 }
 
 impl ColoringData {
     pub fn new(
         blue_score: u64,
         blue_work: BlueWorkType,
-        selected_parent: Hash,
-        mergeset_blues: BlockHashes,
-        mergeset_reds: BlockHashes,
-        blues_anticone_sizes: HashKTypeMap,
+        selected_anchor: Hash,
+        blues: BlockHashes,
+        reds: BlockHashes,
+        historical_max_work: BlueWorkType,
     ) -> Self {
-        Self { blue_score, blue_work, selected_parent, mergeset_blues, mergeset_reds, blues_anticone_sizes }
+        Self { blue_score, blue_work, selected_anchor, blues, reds, historical_max_work }
     }
 
-    pub fn new_with_selected_parent(selected_parent: Hash, k: KType) -> Self {
-        let mut mergeset_blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
-        let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
-        mergeset_blues.push(selected_parent);
-        blues_anticone_sizes.insert(selected_parent, 0);
+    pub fn new_with_selected_anchor(selected_anchor: Hash, k: KType) -> Self {
+        let mut blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
+        blues.push(selected_anchor);
 
         Self {
             blue_score: Default::default(),
             blue_work: Default::default(),
-            selected_parent,
-            mergeset_blues: BlockHashes::new(mergeset_blues),
-            mergeset_reds: Default::default(),
-            blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
+            selected_anchor,
+            blues: BlockHashes::new(blues),
+            reds: Default::default(),
+            historical_max_work: Default::default(),
         }
-    }
-
-    pub fn add_blue(&mut self, block: Hash, blue_anticone_size: KType, block_blues_anticone_sizes: &BlockHashMap<KType>) {
-        // Add the new blue block to mergeset blues
-        BlockHashes::make_mut(&mut self.mergeset_blues).push(block);
-
-        // Get a mut ref to internal anticone size map
-        let blues_anticone_sizes = HashKTypeMap::make_mut(&mut self.blues_anticone_sizes);
-
-        // Insert the new blue block with its blue anticone size to the map
-        blues_anticone_sizes.insert(block, blue_anticone_size);
-
-        // Insert/update map entries for blocks affected by this insertion
-        for (blue, size) in block_blues_anticone_sizes {
-            blues_anticone_sizes.insert(*blue, size + 1);
-        }
-    }
-
-    pub fn add_red(&mut self, block: Hash) {
-        // Add the new red block to mergeset reds
-        BlockHashes::make_mut(&mut self.mergeset_reds).push(block);
-    }
-
-    pub fn finalize_coloring_data(&mut self, blue_score: u64, blue_work: BlueWorkType) {
-        self.blue_score = blue_score;
-        self.blue_work = blue_work;
     }
 }
 
 impl MemSizeEstimator for ColoringData {
     fn estimate_mem_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>();
-        bytes += (self.mergeset_blues.len() + self.mergeset_reds.len()) * size_of::<Hash>();
-        bytes += self.blues_anticone_sizes.len() * size_of::<(Hash, KType)>();
+        bytes += (self.blues.len() + self.reds.len()) * size_of::<Hash>();
         bytes
     }
 }
@@ -102,8 +83,16 @@ pub struct MemoryConflictZoneColoringStore {
     next_version_id: Cell<u64>,
 }
 
+impl MemoryConflictZoneColoringStore {
+    /// Every record that the store holds.
+    #[cfg(test)]
+    pub fn probe_entries(&self) -> Vec<(ConflictZoneColoringKey, Arc<ColoringData>)> {
+        self.coloring_map.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}
+
 pub trait ConflictZoneColoringStoreReader {
-    fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError>;
+    fn get_selected_anchor(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError>;
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError>;
     fn has(&self, key: ConflictZoneColoringKey) -> Result<bool, StoreError>;
 }
@@ -248,8 +237,8 @@ impl MemoryConflictZoneColoringStore {
 }
 
 impl ConflictZoneColoringStoreReader for MemoryConflictZoneColoringStore {
-    fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.selected_parent)
+    fn get_selected_anchor(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
+        Ok(self.get_data(key)?.selected_anchor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -341,8 +330,8 @@ impl DbConflictZoneColoringStore {
 }
 
 impl ConflictZoneColoringStoreReader for DbConflictZoneColoringStore {
-    fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.selected_parent)
+    fn get_selected_anchor(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
+        Ok(self.get_data(key)?.selected_anchor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -512,18 +501,18 @@ mod tests {
         let cd1 = ColoringData {
             blue_score: 10,
             blue_work: Default::default(),
-            selected_parent: Hash::from_u64_word(1),
-            mergeset_blues: Default::default(),
-            mergeset_reds: Default::default(),
-            blues_anticone_sizes: Default::default(),
+            selected_anchor: Hash::from_u64_word(1),
+            blues: Default::default(),
+            reds: Default::default(),
+            historical_max_work: Default::default(),
         };
         let cd2 = ColoringData {
             blue_score: 20,
             blue_work: Default::default(),
-            selected_parent: Hash::from_u64_word(2),
-            mergeset_blues: Default::default(),
-            mergeset_reds: Default::default(),
-            blues_anticone_sizes: Default::default(),
+            selected_anchor: Hash::from_u64_word(2),
+            blues: Default::default(),
+            reds: Default::default(),
+            historical_max_work: Default::default(),
         };
 
         let key1 = ConflictZoneColoringKey::new(root, pov, k1, false);
@@ -559,7 +548,7 @@ mod tests {
         assert_eq!(id, 1);
 
         let key = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(2), 4, false);
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 4));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 4));
         store.insert(key.clone(), data, id).expect("insert");
 
         assert_eq!(store.versions().get(&key).expect("registration read").expect("registered id"), id);
@@ -573,7 +562,7 @@ mod tests {
         assert!(db.get(marker).unwrap().is_some_and(|value| value.is_empty()), "the id marker rides the insert batch");
 
         // A duplicate insert is the unchanged error and marks no id.
-        let again = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 4));
+        let again = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 4));
         let error = store.insert(key.clone(), again, id + 5).unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
         let mut rejected = vec![counter];
@@ -598,7 +587,7 @@ mod tests {
         let id = store.allocate_version().unwrap();
         let key = ConflictZoneColoringKey::new(Hash::from_u64_word(3), Hash::from_u64_word(4), 2, true);
         let mut batch = WriteBatch::default();
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 2));
         store.insert_into(&mut batch, key.clone(), data, id).expect("insert_into");
 
         assert_eq!(store.versions().get(&key).unwrap(), None, "nothing is visible before the batch commits");
@@ -617,7 +606,7 @@ mod tests {
         let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
         let key = ConflictZoneColoringKey::new(Hash::from_u64_word(3), Hash::from_u64_word(4), 2, true);
-        let data = || Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let data = || Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 2));
         let id = store.allocate_version().unwrap();
         store.insert(key.clone(), data(), id).expect("insert");
 
@@ -635,7 +624,7 @@ mod tests {
         let store = MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()));
         let first = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(2), 4, false);
         let second = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(3), 4, false);
-        let data = || Arc::new(ColoringData::new_with_selected_parent(Hash::from_u64_word(9), 4));
+        let data = || Arc::new(ColoringData::new_with_selected_anchor(Hash::from_u64_word(9), 4));
 
         let id = store.allocate_version().unwrap();
         store.insert(first.clone(), data(), id).unwrap();
@@ -689,7 +678,7 @@ mod tests {
         {
             let key = ConflictZoneColoringKey::new(root, Hash::from_u64_word(pov_word), k, free_search);
             let version = store.allocate_version().unwrap();
-            let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, k));
+            let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, k));
             store.insert(key.clone(), data, version).unwrap();
             inserted.push((key, version));
         }
@@ -733,7 +722,7 @@ mod tests {
         let root_a = Hash::from_u64_word(0xAAAA);
         let key = ConflictZoneColoringKey::new(root_a, Hash::from_u64_word(1), 2, false);
         let version = store.allocate_version().unwrap();
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 2));
         store.insert(key.clone(), data, version).unwrap();
         store.get_data(key.clone()).expect("the entry cache is warm before the prune");
 
@@ -758,7 +747,7 @@ mod tests {
         let root = Hash::from_u64_word(0xCCCC);
         let key = ConflictZoneColoringKey::new(root, Hash::from_u64_word(1), u16::MAX, false);
         let version = store.allocate_version().unwrap();
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 2));
         store.insert(key.clone(), data, version).unwrap();
 
         let mut batch = WriteBatch::default();
@@ -784,7 +773,7 @@ mod tests {
         let root_a = Hash::from_u64_word(0xAAAA);
         let key = ConflictZoneColoringKey::new(root_a, Hash::from_u64_word(1), 2, false);
         let old_version = store.allocate_version().unwrap();
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 2));
         store.insert(key.clone(), data.clone(), old_version).unwrap();
 
         let mut batch = WriteBatch::default();

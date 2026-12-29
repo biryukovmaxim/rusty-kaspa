@@ -34,7 +34,7 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
     SignedWork::from(calc_work(bits) * u64::from(k.isqrt()))
 }
 
-/// UMC voter over the UMC tree. Resumes the virtual selected parent's published
+/// UMC voter over the UMC tree. Resumes the virtual selected anchor's published
 /// state, applies the virtual mergeset over it, qualifies the working tree at
 /// the deficit, and publishes the working tree as the side's vote state.
 pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> {
@@ -62,7 +62,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 
 /// What a vote's run builds on, and the arrivals it still has to apply.
 struct VoteResume {
-    /// The reusable saved vote or the selected parent's committed version.
+    /// The reusable saved vote or the selected anchor's committed version.
     base_version: u64,
     /// Events to apply in order on top of the base version.
     remaining_events: Vec<Arrival<Hash, SignedWork>>,
@@ -91,7 +91,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
 
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R> {
     /// The vote's arrival run, oldest first: the virtual mergeset's blues
-    /// beyond the selected parent and the reds of the sides the subgroup does
+    /// beyond the selected anchor and the reds of the sides the subgroup does
     /// not belong to.
     fn zone_events(&self, ctx: &UmcVotingContext<'_>, work: &impl Fn(Hash) -> SignedWork) -> Vec<Arrival<Hash, SignedWork>> {
         let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(ctx.virtual_cd, work).collect();
@@ -112,15 +112,15 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     ) -> (bool, Option<SignedWork>) {
         let tree = &self.store;
         let k = ctx.k;
-        let sp = ctx.virtual_cd.selected_parent;
-        let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, sp, k, false);
+        let selected_anchor = ctx.virtual_cd.selected_anchor;
+        let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, selected_anchor, k, false);
         let committed = tree
             .registered_version_id(&committed_key)
             .expect("registered version lookup failed")
-            .expect("the virtual selected parent is a colored chain block, so it is registered");
+            .expect("the virtual selected anchor is a colored chain block, so it is registered");
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let vote_key = LatestVoteKey::new(ctx.conflict_genesis, k, nca);
-        let resume = self.resolve_vote_resume(tree, &vote_key, sp, events, committed);
+        let resume = self.resolve_vote_resume(tree, &vote_key, selected_anchor, events, committed);
 
         if resume.remaining_events.is_empty() {
             // A pure repeat of the previous vote: the published state answers.
@@ -134,14 +134,14 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             let mut umc_tree = tree.open_tree(k, TreeVersionIds { inherited_version: Some(resume.base_version), output_version });
             let VoteOutcome { accepted, minimum } =
                 umc_tree.apply_events(resume.remaining_events.iter().copied(), self.deficit, is_ancestor);
-            let entry = UmcVoteState { id: output_version, sp, events: events.to_vec() };
+            let entry = UmcVoteState { id: output_version, selected_anchor, events: events.to_vec() };
             tree.commit_vote(k, umc_tree.into_published_version(), &vote_key, &entry).expect("vote commit failed");
             (accepted, minimum)
         }
     }
 
     /// Resume from the last saved vote when its events can be reused.
-    /// Otherwise, start from the selected parent's committed tree.
+    /// Otherwise, start from the selected anchor's committed tree.
     ///
     /// A run extends the side's previous run when it selects the same parent,
     /// every arrival of the previous run is among its own arrivals with the same
@@ -160,7 +160,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         &self,
         tree: &CachedUmcTreeStore<Hash, SignedWork>,
         vote_key: &LatestVoteKey,
-        sp: Hash,
+        selected_anchor: Hash,
         events: &[Arrival<Hash, SignedWork>],
         committed: u64,
     ) -> VoteResume {
@@ -180,7 +180,10 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let keeps_order = remaining_events
             .iter()
             .all(|fresh| entry.events.iter().all(|old| !self.reachability_service.is_dag_ancestor_of(fresh.block, old.block)));
-        if entry.sp != sp || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) || !keeps_order {
+        if entry.selected_anchor != selected_anchor
+            || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue))
+            || !keeps_order
+        {
             return VoteResume { base_version: committed, remaining_events: events.to_vec() };
         }
         VoteResume { base_version: entry.id, remaining_events }

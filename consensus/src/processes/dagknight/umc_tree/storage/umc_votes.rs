@@ -51,9 +51,9 @@ impl AsRef<[u8]> for LatestVoteKey {
 pub struct UmcVoteState<S: Score> {
     /// Head of the run: the state the last vote published.
     pub id: u64,
-    /// Selected parent the run builds on; another selected parent is another run.
-    pub sp: Hash,
-    /// The arrivals applied on top of the selected parent's committed state,
+    /// The saved vote can be extended only from the same selected anchor.
+    pub selected_anchor: Hash,
+    /// The arrivals applied on top of the selected anchor's committed state,
     /// in order. A later vote extends this run only if every one of these
     /// arrivals is among its own.
     pub events: Vec<Arrival<Hash, S>>,

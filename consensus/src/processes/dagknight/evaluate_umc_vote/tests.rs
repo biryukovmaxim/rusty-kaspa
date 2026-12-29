@@ -123,7 +123,7 @@ fn tree_vote_publishes_one_state_per_run() {
     assert!(first.accepted, "the vote answered");
 
     let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the vote published a saved vote");
-    assert_eq!(entry.sp, fixture.virtual_cd.selected_parent, "the entry names the run's selected parent");
+    assert_eq!(entry.selected_anchor, fixture.virtual_cd.selected_anchor, "the entry names the run's selected anchor");
     assert_eq!(entry.events.len() as u64, first.voting_blocks, "the entry carries the run's whole event list");
     assert_eq!(entry.id, reserved, "the vote published at the id it reserved off the shared image");
     assert!(rig.tree_store.metadata(fixture.k, entry.id).unwrap().is_some(), "the vote state is published");
@@ -144,7 +144,7 @@ fn tree_vote_publishes_one_state_per_run() {
 }
 
 /// A blue arrival extends the previous run as a red one does: with the
-/// selected parent standing and one more blue in the virtual mergeset (a
+/// selected anchor standing and one more blue in the virtual mergeset (a
 /// fresh child of the tip), the second vote extends the first run's
 /// published state and lands exactly on the from-scratch rebuild of the
 /// grown run.
@@ -153,10 +153,10 @@ fn tree_vote_extends_the_previous_run_on_a_new_blue() {
     let fixture = Fixture::new();
     let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
     let new_blue: Hash = 101_u64.into();
-    fixture.add_child(new_blue, fixture.virtual_cd.selected_parent);
+    fixture.add_child(new_blue, fixture.virtual_cd.selected_anchor);
     let grown = {
-        let reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
-        Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent, new_blue], reds, 0))
+        let reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
+        Arc::new(make_cd(fixture.virtual_cd.selected_anchor, vec![fixture.virtual_cd.selected_anchor, new_blue], reds, 0))
     };
     let grown_ctx = UmcVotingContext {
         conflict_genesis: fixture.conflict_genesis,
@@ -200,17 +200,17 @@ fn tree_vote_extends_the_previous_run_on_a_new_blue() {
 fn tree_vote_rebuilds_when_a_new_arrival_is_an_ancestor_of_an_applied_one() {
     let fixture = Fixture::new();
     let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
-    let tip = fixture.virtual_cd.selected_parent;
+    let tip = fixture.virtual_cd.selected_anchor;
     let gray_turned_blue: Hash = 102_u64.into();
     let red_above_it: Hash = 103_u64.into();
     let red17: Hash = 17_u64.into();
     fixture.add_child(gray_turned_blue, tip);
     fixture.add_block(red_above_it, &[gray_turned_blue, red17], red17);
-    let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+    let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
     reds.extend([gray_turned_blue, red_above_it]);
     // Vote 1: the chain child of the tip is gray for this side; the red above it is foreign.
     let first_cd = Arc::new(make_cd(tip, vec![tip], reds.clone(), 0));
-    // Vote 2, same selected parent: the former gray is blue now, the red above it still foreign.
+    // Vote 2, same selected anchor: the former gray is blue now, the red above it still foreign.
     let reds_now: Vec<Hash> = reds.iter().copied().filter(|red| *red != gray_turned_blue).collect();
     let second_cd = Arc::new(make_cd(tip, vec![tip, gray_turned_blue], reds_now, 0));
     let first_ctx = UmcVotingContext {
@@ -252,7 +252,7 @@ fn tree_vote_rebuilds_when_a_new_arrival_is_an_ancestor_of_an_applied_one() {
     assert_eq!(second, fresh.vote(&second_ctx), "the rebuilt vote equals a vote that never saw the first run");
 }
 
-/// A block that changed color rebuilds the run: the same selected parent
+/// A block that changed color rebuilds the run: the same selected anchor
 /// and the same blocks, one of them red where the previous run had it
 /// blue, is not an extension, and the vote still equals the from-scratch
 /// rebuild.
@@ -262,8 +262,8 @@ fn tree_vote_rebuilds_when_an_arrival_changed_color() {
     let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
     let moved: Hash = 17_u64.into();
     let blue_first = {
-        let reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().filter(|red| *red != moved).collect();
-        Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent, moved], reds, 0))
+        let reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().filter(|red| *red != moved).collect();
+        Arc::new(make_cd(fixture.virtual_cd.selected_anchor, vec![fixture.virtual_cd.selected_anchor, moved], reds, 0))
     };
     let original = fixture.context();
     let blue_first_ctx = UmcVotingContext {
@@ -282,7 +282,7 @@ fn tree_vote_rebuilds_when_an_arrival_changed_color() {
     let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
     assert_eq!(
         inherited_version(&rig.tree_store, fixture.k, entry.id),
-        Some(rig.state_ids[&fixture.virtual_cd.selected_parent]),
+        Some(rig.state_ids[&fixture.virtual_cd.selected_anchor]),
         "a changed color is not an extension: the run rebuilds on the committed state"
     );
 
@@ -292,7 +292,7 @@ fn tree_vote_rebuilds_when_an_arrival_changed_color() {
 }
 
 /// Every vote state a zone ever published leaves with the zone,
-/// replaced runs included. Three runs for one side (the selected parent
+/// replaced runs included. Three runs for one side (the selected anchor
 /// moves away and back, so two runs are replaced) and the zone prune
 /// through the DagKnight stores leave no record, metadata, marker, side row
 /// or existence key of any of them.
@@ -310,7 +310,7 @@ fn replaced_runs_leave_with_the_zone() {
     let mut state_ids: HashMap<Hash, u64> = HashMap::new();
     for &block in fixture.chain().iter() {
         let id = tree.register_version(ConflictZoneColoringKey::new(root, block, k, false)).unwrap();
-        let extends = state_ids.get(&fixture.reader.get_coloring_data(block).selected_parent).copied();
+        let extends = state_ids.get(&fixture.reader.get_coloring_data(block).selected_anchor).copied();
         let mut builder = tree.open_tree(k, TreeVersionIds { inherited_version: extends, output_version: id });
         builder.apply_events(fixture.block_arrivals(block), SignedWork::zero(), &fixture.ancestry_probe());
         builder.publish().unwrap();
@@ -324,7 +324,7 @@ fn replaced_runs_leave_with_the_zone() {
     );
     let side = LatestVoteKey::new(root, k, fixture.nca());
     let moved: Hash = 10_u64.into();
-    let other_virtual = Arc::new(make_cd(moved, vec![moved], fixture.virtual_cd.mergeset_reds.iter().copied().collect(), 0));
+    let other_virtual = Arc::new(make_cd(moved, vec![moved], fixture.virtual_cd.reds.iter().copied().collect(), 0));
     let other_ctx = UmcVotingContext {
         conflict_genesis: root,
         subgroup: &fixture.subgroup,
@@ -337,7 +337,7 @@ fn replaced_runs_leave_with_the_zone() {
     let head_1 = tree.latest_vote(&side).unwrap().unwrap().id;
     voter.vote(&other_ctx);
     let head_2 = tree.latest_vote(&side).unwrap().unwrap().id;
-    // Back on the first selected parent: a third run replaces the second.
+    // Back on the first selected anchor: a third run replaces the second.
     let run_3 = voter.vote(&fixture.context());
     let head_3 = tree.latest_vote(&side).unwrap().unwrap().id;
     assert!(head_1 < head_2 && head_2 < head_3, "each run takes a fresh id");
@@ -374,7 +374,7 @@ fn replaced_runs_leave_with_the_zone() {
 }
 
 /// The gray appended to the virtual mergeset grows the event run while the
-/// selected parent stands: the second vote must extend the first's published
+/// selected anchor stands: the second vote must extend the first's published
 /// state by the suffix alone and land exactly on the from-scratch rebuild of
 /// the grown run. Kills the prefix validation: an extension without the
 /// entry's exact event prefix double-applies, and a rebuild that ignores a
@@ -386,9 +386,9 @@ fn tree_vote_extends_the_previous_run_on_a_growing_event_run() {
     let new_red: Hash = 100_u64.into();
     fixture.add_child(new_red, 17_u64.into());
     let grown_virtual = {
-        let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
         reds.push(new_red);
-        Arc::new(make_cd(fixture.virtual_cd.selected_parent, fixture.virtual_cd.mergeset_blues.iter().copied().collect(), reds, 0))
+        Arc::new(make_cd(fixture.virtual_cd.selected_anchor, fixture.virtual_cd.blues.iter().copied().collect(), reds, 0))
     };
     let grown_ctx = UmcVotingContext {
         conflict_genesis: fixture.conflict_genesis,
@@ -444,9 +444,9 @@ fn tree_vote_stores_failing_states_and_extends_them() {
     let new_red: Hash = 100_u64.into();
     fixture.add_child(new_red, 17_u64.into());
     let grown_virtual = {
-        let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
         reds.push(new_red);
-        Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent], reds, 0))
+        Arc::new(make_cd(fixture.virtual_cd.selected_anchor, vec![fixture.virtual_cd.selected_anchor], reds, 0))
     };
     let grown_ctx = UmcVotingContext {
         conflict_genesis: fixture.conflict_genesis,
@@ -489,22 +489,23 @@ fn tree_vote_resumes_after_restart() {
     assert_eq!(entry.id, head, "the restart published nothing new: a rebuild would have taken a fresh id");
 }
 
-/// A different selected parent is a different run: the entry is replaced,
+/// A different selected anchor is a different run: the entry is replaced,
 /// never extended across runs.
 #[test]
-fn tree_vote_rebuilds_when_the_run_builds_on_another_selected_parent() {
+fn tree_vote_rebuilds_when_the_run_builds_on_another_selected_anchor() {
     let fixture = Fixture::new();
     let rig = fixture.tree_rig();
     let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
     let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
     voter.vote(&fixture.context());
 
-    let sp: Hash = 10_u64.into();
-    let other_sp_virtual = Arc::new(make_cd(sp, vec![sp], fixture.virtual_cd.mergeset_reds.iter().copied().collect(), 0));
+    let selected_anchor: Hash = 10_u64.into();
+    let other_anchor_virtual =
+        Arc::new(make_cd(selected_anchor, vec![selected_anchor], fixture.virtual_cd.reds.iter().copied().collect(), 0));
     let other_ctx = UmcVotingContext {
         conflict_genesis: fixture.conflict_genesis,
         subgroup: &fixture.subgroup,
-        virtual_cd: &other_sp_virtual,
+        virtual_cd: &other_anchor_virtual,
         k: fixture.k,
         coloring_reader: &fixture.reader,
     };
@@ -512,15 +513,15 @@ fn tree_vote_rebuilds_when_the_run_builds_on_another_selected_parent() {
 
     let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
     let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
-    assert_eq!(entry.sp, sp, "the entry names the new run's selected parent");
+    assert_eq!(entry.selected_anchor, selected_anchor, "the entry names the new run's selected anchor");
     assert_eq!(
         entry.events.len(),
-        fixture.virtual_cd.mergeset_reds.len(),
+        fixture.virtual_cd.reds.len(),
         "the other-parent run replaced the entry, it did not extend it"
     );
 }
 
-/// The contested-zone streak, end to end: the selected parent stands while
+/// The contested-zone streak, end to end: the selected anchor stands while
 /// arrival after arrival lands in the virtual mergeset, so every re-vote
 /// extends the previous run's published state by its suffix alone. The root
 /// minimum slips one work unit per arriving red until the zone fails the
@@ -536,7 +537,7 @@ fn tree_vote_streak_of_arrivals_chains_suffixes_until_the_parent_moves() {
     let fixture = Fixture::new();
     let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
     let unit = SignedWork::from(calc_work(0x207fffff));
-    let tip = fixture.virtual_cd.selected_parent;
+    let tip = fixture.virtual_cd.selected_anchor;
     let rig = fixture.tree_rig();
     let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
     let key = LatestVoteKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
@@ -582,7 +583,7 @@ fn tree_vote_streak_of_arrivals_chains_suffixes_until_the_parent_moves() {
     }
     let mut last = first;
     for step in 0..5u64 {
-        let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
         reds.extend((0..=step).map(|i| Hash::from_u64_word(100 + i)));
         let grown_virtual = Arc::new(make_cd(tip, vec![tip], reds, 0));
         let grown_ctx = UmcVotingContext {
@@ -628,7 +629,7 @@ fn tree_vote_streak_of_arrivals_chains_suffixes_until_the_parent_moves() {
     // identically: the chained extensions composed into the same state.
     let fresh_rig = fixture.tree_rig();
     let fresh_voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
-    let mut final_reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+    let mut final_reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
     final_reds.extend((0..5u64).map(|i| Hash::from_u64_word(100 + i)));
     let final_virtual = Arc::new(make_cd(tip, vec![tip], final_reds.clone(), 0));
     let fresh_ctx = UmcVotingContext {
@@ -646,10 +647,10 @@ fn tree_vote_streak_of_arrivals_chains_suffixes_until_the_parent_moves() {
     assert!(rig.tree_store.metadata(fixture.k, head).unwrap().is_some(), "the streak's states stay published");
 
     // The parent finally moves: a heavier same-side block becomes the
-    // selected parent, the entry misses, and the vote rebuilds from that
+    // selected anchor, the entry misses, and the vote rebuilds from that
     // parent's committed state rather than the streak's head.
-    let sp: Hash = 10_u64.into();
-    let moved_virtual = Arc::new(make_cd(sp, vec![sp, tip], final_reds, 0));
+    let selected_anchor: Hash = 10_u64.into();
+    let moved_virtual = Arc::new(make_cd(selected_anchor, vec![selected_anchor, tip], final_reds, 0));
     let moved_ctx = UmcVotingContext {
         conflict_genesis: fixture.conflict_genesis,
         subgroup: &fixture.subgroup,
@@ -659,10 +660,10 @@ fn tree_vote_streak_of_arrivals_chains_suffixes_until_the_parent_moves() {
     };
     voter.vote(&moved_ctx);
     let entry = rig.tree_store.latest_vote(&key).unwrap().expect("the side published its run");
-    assert_eq!(entry.sp, sp, "the entry names the new selected parent");
+    assert_eq!(entry.selected_anchor, selected_anchor, "the entry names the new selected anchor");
     assert_eq!(
         inherited_version(&rig.tree_store, fixture.k, entry.id),
-        Some(rig.state_ids[&sp]),
+        Some(rig.state_ids[&selected_anchor]),
         "the moved run rebuilds on the new parent's committed state, not on the streak's head"
     );
     assert_eq!(entry.events.len(), 12, "the tip's blue plus the eleven reds");

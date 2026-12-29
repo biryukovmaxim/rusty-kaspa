@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use kaspa_consensus_core::{
-    BlockHashMap, HashKTypeMap, HashMapCustomHasher, KType,
+    KType,
     blockhash::{BlockHashes, ORIGIN},
 };
 use kaspa_database::create_temp_db;
@@ -52,14 +52,7 @@ impl ColoringReader for MemoryColoringReader {
 }
 
 pub fn make_cd(sp: Hash, blues: Vec<Hash>, reds: Vec<Hash>, blue_score: u64) -> ColoringData {
-    ColoringData::new(
-        blue_score,
-        Default::default(),
-        sp,
-        BlockHashes::new(blues),
-        BlockHashes::new(reds),
-        HashKTypeMap::new(BlockHashMap::new()),
-    )
+    ColoringData::new(blue_score, Default::default(), sp, BlockHashes::new(blues), BlockHashes::new(reds), Default::default())
 }
 
 /// JSON shape of the UMC fixture zone in umc_fixture.json
@@ -83,7 +76,7 @@ struct UmcFixtureBlock {
     cd: Option<ZoneCd>,
 }
 
-/// A zone block's coloring mergeset; its selected parent is the block's own `sp`.
+/// A zone block's coloring mergeset; its selected anchor is the block's own `sp`.
 #[derive(Deserialize)]
 struct ZoneCd {
     blues: Vec<u64>,
@@ -100,7 +93,7 @@ struct VirtualCd {
 }
 
 /// UMC voting fixture with a known and hand-calculated result. The zone data (topology,
-/// selected parents, header blue works, and the zone coloring) is loaded from
+/// selected anchors, header blue works, and the zone coloring) is loaded from
 /// `dag_knight_umc_fixture.json`; it is the whitepaper DAG's final conflict (tips
 /// `[11, 17]`, conflict genesis `1`, subgroup `[11]`, `k = 0`), where `8` is the one gray.
 /// See `expected_score()` for the protocol-independent oracle of the expected score.
@@ -253,7 +246,7 @@ impl Fixture {
     }
 
     /// One chain block's coloring arrivals, exactly the events a state build
-    /// applies: the block's merged blues beyond its selected parent, the
+    /// applies: the block's merged blues beyond its selected anchor, the
     /// block itself, and the reds of the sides the block does not belong to.
     pub fn block_arrivals(&self, block: Hash) -> Vec<Arrival<Hash, SignedWork>> {
         let cd = self.reader.get_coloring_data(block);
@@ -277,10 +270,10 @@ impl Fixture {
     /// parent, genesis included, bottom-up: the order the states build in.
     pub fn chain(&self) -> Vec<Hash> {
         let mut chain = Vec::new();
-        let mut current = self.virtual_cd.selected_parent;
+        let mut current = self.virtual_cd.selected_anchor;
         while current != self.conflict_genesis {
             chain.push(current);
-            current = self.reader.get_coloring_data(current).selected_parent;
+            current = self.reader.get_coloring_data(current).selected_anchor;
         }
         chain.push(self.conflict_genesis);
         chain.reverse();
@@ -301,7 +294,7 @@ impl Fixture {
 
     /// A DB-backed UMC tree facade carrying the fixture zone's states: each chain
     /// block's state is published at the id its anchor key registers, extending its
-    /// selected parent's state with its coloring arrivals, exactly the state image
+    /// selected anchor's state with its coloring arrivals, exactly the state image
     /// a vote resumes from.
     pub fn tree_rig(&self) -> TreeRig {
         let (lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -311,7 +304,7 @@ impl Fixture {
         let mut state_ids: HashMap<Hash, u64> = HashMap::new();
         for &block in &chain {
             let id = tree_store.register_version(ConflictZoneColoringKey::new(self.conflict_genesis, block, self.k, false)).unwrap();
-            let extends = state_ids.get(&self.reader.get_coloring_data(block).selected_parent).copied();
+            let extends = state_ids.get(&self.reader.get_coloring_data(block).selected_anchor).copied();
             let mut builder = tree_store.open_tree(self.k, TreeVersionIds { inherited_version: extends, output_version: id });
             for arrival in self.block_arrivals(block) {
                 builder.apply_vote(arrival, &self.ancestry_probe());

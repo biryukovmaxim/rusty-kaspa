@@ -8,13 +8,13 @@ use super::super::Arrival;
 use super::tree_encoding::ScoreWire;
 use super::umc_votes::UmcVoteState;
 
-/// Wire: `id (u64 BE) | sp (32) | events_len (u32) | events (block 32 | blue 1
+/// Wire: `id (u64 BE) | selected_anchor (32) | events_len (u32) | events (block 32 | blue 1
 /// | work wire each)`.
 pub(super) fn encode<S: ScoreWire>(entry: &UmcVoteState<S>) -> Vec<u8> {
     let work_len = std::mem::size_of::<S::Wire>();
     let mut out = Vec::with_capacity(8 + kaspa_hashes::HASH_SIZE + 4 + (33 + work_len) * entry.events.len());
     out.extend_from_slice(&entry.id.to_be_bytes());
-    out.extend_from_slice(entry.sp.as_slice());
+    out.extend_from_slice(entry.selected_anchor.as_slice());
     out.extend_from_slice(&(entry.events.len() as u32).to_be_bytes());
     for event in &entry.events {
         out.extend_from_slice(event.block.as_slice());
@@ -29,7 +29,7 @@ pub(super) fn decode<S: ScoreWire>(bytes: &[u8]) -> StoreResult<UmcVoteState<S>>
     let bad = || StoreError::DataInconsistency("malformed saved vote".to_string());
     let mut cursor = Cursor { bytes, at: 0 };
     let id = cursor.u64().ok_or_else(bad)?;
-    let sp = cursor.hash().ok_or_else(bad)?;
+    let selected_anchor = cursor.hash().ok_or_else(bad)?;
     let events_len = cursor.u32().ok_or_else(bad)? as usize;
     // The wire length is untrusted: cap the pre-allocation by what the
     // remaining bytes can hold, so a corrupt row fails as DataInconsistency
@@ -42,7 +42,7 @@ pub(super) fn decode<S: ScoreWire>(bytes: &[u8]) -> StoreResult<UmcVoteState<S>>
         let work = S::Wire::read_from_bytes(cursor.take(std::mem::size_of::<S::Wire>()).ok_or_else(bad)?).map_err(|_| bad())?;
         events.push(Arrival { block, blue, work: S::from_wire(&work) });
     }
-    Ok(UmcVoteState { id, sp, events })
+    Ok(UmcVoteState { id, selected_anchor, events })
 }
 
 /// Read cursor over a wire buffer.

@@ -723,7 +723,7 @@ fn pruned_conflict_reclaims_every_namespace() {
     // the registration allocated, exactly as a committed insert does.
     let register_state = |key: ConflictZoneColoringKey, extends: Option<u64>, first: u64, last: u64| -> u64 {
         let version = coloring.allocate_version().unwrap();
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, k));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, k));
         coloring.insert(key.clone(), data, version).unwrap();
         let mut b = tree.open_tree(k, TreeVersionIds { inherited_version: extends, output_version: version });
         for value in first..=last {
@@ -856,7 +856,7 @@ fn a_reserved_id_becomes_durable_when_the_vote_is_published() {
     assert_eq!(db.get(marker(id)).unwrap(), None, "no marker before the publish");
     assert_eq!(count_prefixed(&db, &index), 0, "no existence key before the publish");
 
-    stores.commit_vote(0, leaf_state(id, 3), &key, &UmcVoteState { id, sp: Hash::from_u64_word(33), events: vec![] }).unwrap();
+    stores.commit_vote(0, leaf_state(id, 3), &key, &UmcVoteState { id, selected_anchor: Hash::from_u64_word(33), events: vec![] }).unwrap();
 
     assert!(db.get(marker(id)).unwrap().is_some(), "the marker committed with the publish");
     assert_eq!(count_prefixed(&db, &index), 1, "the existence key committed with the publish");
@@ -881,16 +881,23 @@ fn vote_states_are_pruned_with_the_zone() {
 
     // Two runs for the side: the second replaces the first.
     let mut heads = Vec::new();
-    for (value, sp) in [(3u64, 33u64), (4, 44)] {
+    for (value, selected_anchor) in [(3u64, 33u64), (4, 44)] {
         let id = stores.reserve_id().unwrap();
-        stores.commit_vote(0, leaf_state(id, value), &key, &UmcVoteState { id, sp: Hash::from_u64_word(sp), events: vec![] }).unwrap();
+        stores
+            .commit_vote(
+                0,
+                leaf_state(id, value),
+                &key,
+                &UmcVoteState { id, selected_anchor: Hash::from_u64_word(selected_anchor), events: vec![] },
+            )
+            .unwrap();
         heads.push(id);
     }
     assert_eq!(stores.latest_vote(&key).unwrap().unwrap().id, heads[1], "the second run replaced the side's row");
     // A vote state of another zone stays out of the prune.
     let other = LatestVoteKey::new(Hash::from_u64_word(99), 0, Hash::from_u64_word(22));
     let other_id = stores.reserve_id().unwrap();
-    stores.commit_vote(0, leaf_state(other_id, 9), &other, &UmcVoteState { id: other_id, sp: root, events: vec![] }).unwrap();
+    stores.commit_vote(0, leaf_state(other_id, 9), &other, &UmcVoteState { id: other_id, selected_anchor: root, events: vec![] }).unwrap();
     assert_eq!(count_prefixed(&db, &index), 2, "one existence key per vote state of the zone");
 
     let mut batch = WriteBatch::default();
