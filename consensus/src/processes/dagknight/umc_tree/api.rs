@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 
 use kaspa_consensus_core::KType;
-#[cfg(test)]
-use kaspa_database::prelude::StoreError;
-use kaspa_database::prelude::StoreResult;
+use kaspa_database::prelude::{StoreError, StoreResult};
 use rocksdb::WriteBatch;
 
 #[cfg(test)]
@@ -55,7 +53,6 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     /// Root minimum of a published state; `None` only for a published state with
     /// no leaves. An unknown version is a `DataInconsistency` error, never a
     /// vacuous "no minimum" answer.
-    #[cfg(test)]
     fn minimum_score(&self, k: KType, version: u64) -> StoreResult<Option<S>> {
         let Some(metadata) = self.metadata(k, version)? else {
             return Err(StoreError::DataInconsistency(format!("unknown umc version {version} (k {k})")));
@@ -73,19 +70,16 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     /// Whether the published state passes the UMC test at `deficit`: the root
     /// minimum is at least `-deficit`; a state with no leaves qualifies vacuously.
     /// An unknown version is a `DataInconsistency` error, never a vacuous pass.
-    #[cfg(test)]
     fn qualifies(&self, k: KType, version: u64, deficit: S) -> StoreResult<bool> {
         Ok(self.minimum_score(k, version)?.is_none_or(|m| m >= -deficit))
     }
 }
 
-/// Write-side contract: atomic publication, alone or joined with a caller's
-/// batch, and the registration and id allocation test rigs use.
+/// Write-side contract: atomic publication, alone or joined with a caller's batch, the content-key registration the vote resolves through.
 pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     /// Register `key` and return the version id reserved for it: durable once
     /// this returns, and the id a later publish under `key` publishes at. A key
     /// that is already registered returns its id without reserving another.
-    #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64>;
 
     /// Reserve the next id off the store's id space and mark it, for an unanchored state.

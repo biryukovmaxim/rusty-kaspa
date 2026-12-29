@@ -11,7 +11,7 @@ use rocksdb::WriteBatch;
 use zerocopy::IntoBytes;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, ReservedId, StoreError, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreError, StoreResult, VersionMap};
 use kaspa_database::registry::DatabaseStorePrefixes;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
@@ -52,10 +52,9 @@ impl<T, S> DbUmcTreeStore<T, S> {
         }
     }
 
-    /// Reserve the next id off the shared image, in memory only: nothing is durable
-    /// until a batch carrying the id commits.
-    pub(crate) fn reserve_id(&self) -> StoreResult<ReservedId> {
-        self.anchors.reserve()
+    /// Delete the marker of `version` into `writer`; an already-absent marker is a no-op.
+    pub(crate) fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        self.anchors.delete_marker_into(writer, version)
     }
 
     /// Commit `batch`, whoever built it.
@@ -119,14 +118,8 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Db
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTreeStore<T, S> {
-    #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
-        // Idempotent at the store level: a key that is already registered
-        // answers from the map instead of reserving again.
-        Ok(match self.anchors.get(&key)? {
-            Some(version) => version,
-            None => self.anchors.register(&key)?,
-        })
+        self.anchors.register(&key)
     }
 
     #[cfg(test)]

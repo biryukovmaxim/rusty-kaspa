@@ -14,13 +14,14 @@
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
 //! shared with the coloring store; a read refills that map's own cache.
 //!
+//! Speculative vote states publish under the zone's content keys, each an anchored registration the zone prune reclaims with the zone.
+//! Each state also carries an existence key under its zone root, so the same prune finds every state the zone ever published by enumerating those keys; a superseded run leaves with the zone exactly like the current one does.
 
 use std::collections::HashSet;
-use std::hash::Hash;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, ReservedId, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreResult, VersionMap};
 use kaspa_hashes::Hash;
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
@@ -30,6 +31,7 @@ use super::cache::BoundedCache;
 use super::db::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata};
+use super::speculative::{SpeculativeEntry, SpeculativeKey, SpeculativeStore};
 use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};
 use crate::processes::dagknight::{AncestryProbe, OpenTree, TreeBuilder};
 
@@ -53,6 +55,8 @@ pub struct UmcTreeStores<T, S> {
     db: DbUmcTreeStore<T, S>,
     /// Both bounded caches under one lock.
     caches: Mutex<Caches<T, S>>,
+    /// The subgroup rows and the existence keys of speculative vote states.
+    speculative_store: SpeculativeStore,
 }
 
 /// The facade's node-record and version-metadata caches, locked together.
@@ -73,40 +77,54 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
                 nodes: BoundedCache::new(capacities.nodes),
                 versions: BoundedCache::new(capacities.metadata),
             }),
+            speculative_store: SpeculativeStore::new(db),
         }
     }
 
-    /// Reserve the next id off the shared image, in memory only: nothing is
-    /// durable until a batch carrying the id's marker commits, and a reserved
-    /// id nothing marks is handed out again after a restart.
-    pub fn reserve_id(&self) -> StoreResult<ReservedId> {
-        self.db.reserve_id()
+    /// The subgroup's latest speculative vote state, or `None` when it has none.
+    pub fn speculative_entry(&self, key: &SpeculativeKey) -> StoreResult<Option<SpeculativeEntry<S>>> {
+        self.speculative_store.get(key)
     }
 
-    /// Enter a published state into both caches. Eviction is a pure drop
-    /// because the database copy is durable.
-    fn write_through(&self, k: KType, publish: &PublishedVersion<T, S>) {
-        let mut caches = self.caches.lock();
-        for (coord, record) in &publish.records {
-            caches.nodes.insert(NodeKey::new(self.db.node_prefix, publish.version, k, coord.h, coord.j), record.clone());
-        }
-        caches.versions.insert(VersionKey::new(self.db.version_prefix, publish.version, k), publish.metadata.clone());
-    }
-}
-
-impl<T: Clone + Eq + Hash + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
-    /// Start a working tree in partition `k` from scratch, or extending the
-    /// published state named by `open.extends`, publishing at
-    /// `open.publishes_at` and consulting `is_ancestor` for chain navigation;
-    /// panics on an unknown anchor version. The builder captures `k` and
-    /// routes every query through it.
-    pub fn begin<'a>(
-        &'a self,
+    /// Publish `publish` as the speculative state of the subgroup `key` names, in one batch with everything that makes it findable again: the subgroup's row and the state's existence key.
+    /// The id must be the one the content key's registration allocated and name the state `publish` publishes; a registered id is already durable, so the batch carries no id marker.
+    /// A failed batch exposes nothing, and a read that misses the caches before the write-through is answered by the database.
+    pub fn publish_speculative(
+        &self,
         k: KType,
-        open: OpenTree,
-        is_ancestor: impl Fn(AncestryProbe<'_, T>) -> bool + 'a,
-    ) -> TreeBuilder<'a, T, S, Self> {
-        TreeBuilder::begin(self, k, open, is_ancestor)
+        publish: PublishedVersion<T, S>,
+        key: &SpeculativeKey,
+        entry: &SpeculativeEntry<S>,
+        id: u64,
+    ) -> StoreResult<u64> {
+        debug_assert_eq!(id, publish.version, "the registered id names the published state");
+        let mut batch = WriteBatch::default();
+        self.db.write_publish(&mut BatchDbWriter::new(&mut batch), k, &publish)?;
+        self.speculative_store.write_into(&mut BatchDbWriter::new(&mut batch), key, entry)?;
+        self.db.write(batch)?;
+        self.write_through(k, &publish);
+        Ok(publish.version)
+    }
+
+    /// Record the subgroup's latest run without publishing a state: the subgroup's row
+    /// and the existence key of `entry.id`, one batch, one commit.
+    pub fn record_speculative(&self, key: &SpeculativeKey, entry: &SpeculativeEntry<S>) -> StoreResult<()> {
+        let mut batch = WriteBatch::default();
+        self.speculative_store.write_into(&mut BatchDbWriter::new(&mut batch), key, entry)?;
+        self.db.write(batch)
+    }
+
+    /// Delete the zone's speculative states with their markers, subgroup rows and
+    /// existence keys into `writer`, and return the states as `(k, version)`.
+    /// Nothing becomes visible until the caller's batch commits; pass the
+    /// result to [`Self::forget_versions`] afterwards.
+    pub fn prune_speculative_into(&self, writer: &mut impl DbWriter, root: Hash) -> StoreResult<Vec<(KType, u64)>> {
+        let states = self.speculative_store.prune_rooted_into(writer, root)?;
+        for &(k, version) in &states {
+            self.db.prune_version_into(writer, k, version)?;
+            self.db.delete_marker_into(writer, version)?;
+        }
+        Ok(states)
     }
 
     /// Delete the records and the metadata of the pruned registrations' states
@@ -123,7 +141,7 @@ impl<T: Clone + Eq + Hash + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S>
     /// Drop the given versions from both caches. Only valid after the batch
     /// that removed them committed: called earlier, a read could refill a
     /// cache with rows the database still serves. The version map's entry
-    /// cache is settled through the prune receipt instead, alongside the
+    /// cache is settled through the same prune's forget instead, alongside the
     /// registration cache it shares.
     pub fn forget_versions(&self, versions: impl IntoIterator<Item = u64>) {
         let dead: HashSet<u64> = versions.into_iter().collect();
@@ -133,6 +151,32 @@ impl<T: Clone + Eq + Hash + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S>
         let mut caches = self.caches.lock();
         caches.nodes.remove_versions(|key| dead.contains(&key.version()));
         caches.versions.remove_versions(|key| dead.contains(&key.version()));
+    }
+
+    /// Enter a published state into both caches. Eviction is a pure drop
+    /// because the database copy is durable.
+    fn write_through(&self, k: KType, publish: &PublishedVersion<T, S>) {
+        let mut caches = self.caches.lock();
+        for (coord, record) in &publish.records {
+            caches.nodes.insert(NodeKey::new(self.db.node_prefix, publish.version, k, coord.h, coord.j), record.clone());
+        }
+        caches.versions.insert(VersionKey::new(self.db.version_prefix, publish.version, k), publish.metadata.clone());
+    }
+}
+
+impl<T: Clone + Eq + std::hash::Hash + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
+    /// Start a working tree in partition `k` from scratch, or extending the
+    /// published state named by `open.extends`, publishing at
+    /// `open.publishes_at` and consulting `is_ancestor` for chain navigation;
+    /// panics on an unknown anchor version. The builder captures `k` and
+    /// routes every query through it.
+    pub fn begin<'a>(
+        &'a self,
+        k: KType,
+        open: OpenTree,
+        is_ancestor: impl Fn(AncestryProbe<'_, T>) -> bool + 'a,
+    ) -> TreeBuilder<'a, T, S, Self> {
+        TreeBuilder::begin(self, k, open, is_ancestor)
     }
 }
 
@@ -159,7 +203,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeStores<T, S> {
-    #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
         self.db.register_version(key)
     }
@@ -190,7 +233,7 @@ mod tests {
 
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DbKey, ReservedId, StoreError, VersionNamespaces};
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DbKey, StoreError, VersionNamespaces};
 
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
@@ -960,11 +1003,11 @@ mod tests {
 
         // One batch, one commit, then the caches are forgotten.
         let mut batch = WriteBatch::default();
-        let (registrations, staged) =
+        let (registrations, _) =
             coloring.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), Hash::from_u64_word(0xAAAA)).unwrap();
         tree.prune_versions_into(&mut BatchDbWriter::new(&mut batch), &registrations).unwrap();
         db.write(batch).unwrap();
-        coloring.forget_rooted(&registrations, &staged);
+        coloring.forget_rooted(&registrations);
         tree.forget_versions(registrations.iter().map(|registration| registration.version));
 
         let dead: HashSet<u64> = [s1, s2, s3].into();
@@ -1035,11 +1078,133 @@ mod tests {
         // reads back clean.
         let fresh = tree.register_version(keys_a[0].clone()).unwrap();
         assert!(fresh > x2, "the re-registration takes a new id");
-        let mut b = tree.begin(k, OpenTree { extends: None, publishes_at: fresh });
+        let mut b = tree.begin(k, OpenTree { extends: None, publishes_at: fresh }, never);
         b.append_leaf(21);
         b.append_leaf(22);
         assert_eq!(b.publish().unwrap(), fresh);
         assert_eq!(tree.scores(k, fresh).unwrap(), leaf_scores(&[(21, 0), (22, 0)]));
         assert_eq!(tree.minimum_score(k, fresh).unwrap(), Some(0));
+    }
+
+    /// A registered id is durable with its registration, before any publish: the speculative publish then adds the state, the subgroup row and the existence key in one batch, so a crash between the two leaves a key that resolves with no state behind it.
+    #[test]
+    fn a_registered_id_is_durable_with_its_registration() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let root = Hash::from_u64_word(11);
+        let key = SpeculativeKey::new(root, 0, Hash::from_u64_word(22));
+        let fresh_map = || VersionMap::<ConflictZoneColoringKey>::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 0);
+        let index = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex), root.as_slice());
+        let marker = |id: u64| prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &id.to_be_bytes());
+
+        // The registration without its publish: the crash window.
+        let id = stores.register_version(anchor_key(AnchorInput { root: 11, pov: 33, k: 0 })).unwrap();
+        assert!(db.get(marker(id)).unwrap().is_some(), "the id is durable with its registration");
+        assert_eq!(fresh_map().reserve().unwrap().get(), id + 1, "a fresh map moves past the id");
+        assert_eq!(count_prefixed(&db, &index), 0, "no existence key before the publish");
+        assert!(stores.speculative_entry(&key).unwrap().is_none(), "no subgroup row before the publish");
+        assert!(stores.metadata(0, id).unwrap().is_none(), "the registration published no state");
+
+        stores
+            .publish_speculative(0, leaf_state(id, 3), &key, &SpeculativeEntry { id, sp: Hash::from_u64_word(44), events: vec![] }, id)
+            .unwrap();
+
+        assert_eq!(count_prefixed(&db, &index), 1, "the existence key committed with the publish");
+        assert!(stores.speculative_entry(&key).unwrap().is_some(), "the subgroup row committed with the publish");
+        assert_eq!(stores.scores(0, id).unwrap(), leaf_scores(&[(3, 0)]), "the state committed with the publish");
+    }
+
+    /// A registration that began before the winner's committed and lands after it keeps the id already standing: the key's entry never moves to the latecomer's still-unpublished id, so the losing vote's fallback resolves the winner's published state and its qualification answers.
+    #[test]
+    fn a_late_twin_registration_keeps_the_losing_vote_on_the_winner() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db, 100, 100, 0);
+        let key = anchor_key(AnchorInput { root: 11, pov: 33, k: 0 });
+        let subgroup_key = SpeculativeKey::new(Hash::from_u64_word(11), 0, Hash::from_u64_word(22));
+
+        // The winner's registration and publish, at the id the losing vote shares.
+        let shared = stores.register_version(key.clone()).unwrap();
+        stores
+            .publish_speculative(
+                0,
+                leaf_state(shared, 3),
+                &subgroup_key,
+                &SpeculativeEntry { id: shared, sp: Hash::from_u64_word(44), events: vec![] },
+                shared,
+            )
+            .unwrap();
+
+        // The late twin: a registration for the same key that read it as a miss before the winner's commit and lands after it.
+        stores.register_version(key.clone()).unwrap();
+
+        // The losing vote's fallback reads: the entry's id and its qualification.
+        let id = stores.resolve_anchor(&key).unwrap().unwrap();
+        assert!(stores.qualifies(0, id, 0).unwrap(), "the winner's state answers the losing vote");
+        assert_eq!(id, shared, "the entry keeps the id the publish proved");
+    }
+
+    /// The zone prune returns every speculative state under the root, head and superseded states alike, and deletes their records, metadata and markers with the subgroup rows; a state of another zone stays out of the prune.
+    #[test]
+    fn speculative_states_leave_with_the_zone() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let root = Hash::from_u64_word(11);
+        let key = SpeculativeKey::new(root, 0, Hash::from_u64_word(22));
+        let row = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculative), key.as_ref());
+        let index = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex), root.as_slice());
+        let marker = |id: u64| prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &id.to_be_bytes());
+
+        // Two runs for the subgroup: the second replaces the first.
+        let mut heads = Vec::new();
+        for (pov, value, sp) in [(60u64, 3u64, 33u64), (61, 4, 44)] {
+            let id = stores.register_version(anchor_key(AnchorInput { root: 11, pov, k: 0 })).unwrap();
+            stores
+                .publish_speculative(
+                    0,
+                    leaf_state(id, value),
+                    &key,
+                    &SpeculativeEntry { id, sp: Hash::from_u64_word(sp), events: vec![] },
+                    id,
+                )
+                .unwrap();
+            heads.push(id);
+        }
+        assert_eq!(stores.speculative_entry(&key).unwrap().unwrap().id, heads[1], "the second run replaced the subgroup's row");
+        // A speculative state of another zone stays out of the prune.
+        let other = SpeculativeKey::new(Hash::from_u64_word(99), 0, Hash::from_u64_word(22));
+        let other_id = stores.register_version(anchor_key(AnchorInput { root: 99, pov: 70, k: 0 })).unwrap();
+        stores
+            .publish_speculative(
+                0,
+                leaf_state(other_id, 9),
+                &other,
+                &SpeculativeEntry { id: other_id, sp: root, events: vec![] },
+                other_id,
+            )
+            .unwrap();
+        assert_eq!(count_prefixed(&db, &index), 2, "one existence key per speculative state of the zone");
+
+        let mut batch = WriteBatch::default();
+        let mut pruned = stores.prune_speculative_into(&mut BatchDbWriter::new(&mut batch), root).unwrap();
+        assert_eq!(count_prefixed(&db, &index), 2, "nothing is deleted before the batch commits");
+        db.write(batch).unwrap();
+        stores.forget_versions(pruned.iter().map(|(_, id)| *id));
+
+        pruned.sort_unstable();
+        assert_eq!(pruned, vec![(0, heads[0]), (0, heads[1])], "the prune returns the superseded state and the head alike");
+        assert_eq!(count_prefixed(&db, &index), 0, "the zone's existence keys are gone");
+        assert_eq!(db.get(row).unwrap(), None, "the subgroup row is gone");
+        for id in heads {
+            assert!(db.get(marker(id)).unwrap().is_none(), "marker of state {id} is gone");
+            assert!(stores.metadata(0, id).unwrap().is_none(), "state {id} is gone");
+            assert!(
+                matches!(stores.scores(0, id).unwrap_err(), StoreError::DataInconsistency(ref message) if message.contains("unknown umc version")),
+                "state {id} reads as never published"
+            );
+        }
+        assert!(stores.speculative_entry(&key).unwrap().is_none(), "the subgroup has no speculative state");
+        // The other zone's state stands.
+        assert!(stores.metadata(0, other_id).unwrap().is_some(), "another zone's speculative state stands");
+        assert!(stores.speculative_entry(&other).unwrap().is_some());
     }
 }
