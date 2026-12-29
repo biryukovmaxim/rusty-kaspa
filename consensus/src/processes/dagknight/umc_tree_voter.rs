@@ -12,6 +12,8 @@ use kaspa_database::prelude::StoreError;
 use kaspa_hashes::{BlockHash, Hash};
 use num_traits::Zero;
 
+#[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+use crate::processes::dagknight::DagknightCounters;
 use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
@@ -43,6 +45,11 @@ pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone
     store: Arc<UmcTreeStores<Hash, SignedWork>>,
     /// Work the root minimum may fall short of.
     deficit: SignedWork,
+    /// Where the applied-arrival counter is recorded, when enabled.
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+    counters: Option<Arc<DagknightCounters>>,
+    /// Skips the subgroups' speculative states entirely: every run builds pure committed, for isolating the incremental layer's contribution.
+    no_speculative: bool,
 }
 
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R> {
@@ -53,7 +60,28 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         store: Arc<UmcTreeStores<Hash, SignedWork>>,
         deficit: SignedWork,
     ) -> Self {
-        Self { headers_store, reachability_service, store, deficit }
+        Self {
+            headers_store,
+            reachability_service,
+            store,
+            deficit,
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+            counters: None,
+            no_speculative: false,
+        }
+    }
+
+    /// Records the applied-arrival counter of each vote into `counters`.
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+    pub fn with_counters(mut self, counters: Arc<DagknightCounters>) -> Self {
+        self.counters = Some(counters);
+        self
+    }
+
+    /// Selects pure committed runs: the subgroup's speculative state is never resumed, so a vote that builds applies its whole run over the selected parent's committed state; a view the zone already built still answers from the content key with zero applies.
+    pub fn with_no_speculative(mut self, no_speculative: bool) -> Self {
+        self.no_speculative = no_speculative;
+        self
     }
 
     /// The vote's arrival run, oldest first: the virtual mergeset's blues
@@ -90,8 +118,8 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     /// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
     /// A registration whose publish never committed rebuilds at the id the key already has.
     /// A publish that lost the id to a concurrent vote for the identical view answers from the state that won it.
-    /// Returns the qualification and the root minimum it rests on.
-    fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>) {
+    /// Returns the qualification, the root minimum it rests on, and the state the answer came from.
+    fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>, u64) {
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
         let tree = &self.store;
         let k = ctx.k;
@@ -103,7 +131,11 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             // The zone built this exact view before: its published state answers.
             let accepted = tree.qualifies(k, id, self.deficit).expect("content state qualification read failed");
             let minimum = tree.minimum_score(k, id).expect("content state minimum read failed");
-            return (accepted, minimum);
+            #[cfg(feature = "speculative-debugging")]
+            if let Some(counters) = &self.counters {
+                counters.record_from_content_key();
+            }
+            return (accepted, minimum, id);
         }
         let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, sp, k, false);
         let committed = tree
@@ -113,11 +145,16 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let subgroup_key = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
         let resume = self.speculative_resume(tree, &subgroup_key, sp, events, committed);
+        #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+        if let Some(counters) = &self.counters {
+            counters.record_speculative_stats(resume.run.len() as u64, resume.extends != committed);
+        }
+
         if resume.run.is_empty() {
             // The subgroup's previous run already carries this vote's arrivals while the view's content key is not registered: the state the entry points at answers, and nothing publishes.
             let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("speculative qualification read failed");
             let minimum = tree.minimum_score(k, resume.extends).expect("speculative minimum read failed");
-            return (accepted, minimum);
+            return (accepted, minimum, resume.extends);
         }
         // A view new to the zone registers its key; the idempotent registration answers a registered-but-unpublished key with the id it already has, so the crash window burns no id.
         let publishes_at = tree.register_version(content_key.clone()).expect("content key registration failed");
@@ -125,7 +162,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit);
         let entry = SpeculativeEntry { id: publishes_at, sp, events: events.to_vec() };
         match tree.publish_speculative(k, builder.finish(), &subgroup_key, &entry, publishes_at) {
-            Ok(_) => (accepted, minimum),
+            Ok(_) => (accepted, minimum, publishes_at),
             // A concurrent vote for the identical view won this id's publish: the state it left there is this view's own answer, the identical colored arrival multiset lands on the same scores, so the losing vote answers from it and records its run against it.
             Err(StoreError::KeyAlreadyExists(_)) => {
                 let id = tree
@@ -135,7 +172,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
                 tree.record_speculative(&subgroup_key, &entry).expect("speculative row write failed");
                 let accepted = tree.qualifies(k, id, self.deficit).expect("content state qualification read failed");
                 let minimum = tree.minimum_score(k, id).expect("content state minimum read failed");
-                (accepted, minimum)
+                (accepted, minimum, id)
             }
             Err(error) => panic!("speculative publish failed: {error:?}"),
         }
@@ -143,7 +180,8 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 
     /// What this vote's run builds on: the subgroup's previous run when it can be
     /// extended (the module doc states the conditions), otherwise the selected
-    /// parent's committed state with the whole run.
+    /// parent's committed state with the whole run. A voter that skips the
+    /// subgroup states never extends.
     fn speculative_resume(
         &self,
         tree: &UmcTreeStores<Hash, SignedWork>,
@@ -152,6 +190,9 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events: &[Arrival<Hash, SignedWork>],
         committed: u64,
     ) -> SpeculativeResume {
+        if self.no_speculative {
+            return SpeculativeResume { extends: committed, run: events.to_vec() };
+        }
         let previous = tree.speculative_entry(subgroup_key).expect("speculative entry read failed");
         let Some(entry) = previous else {
             return SpeculativeResume { extends: committed, run: events.to_vec() };
@@ -168,17 +209,51 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let keeps_order = run
             .iter()
             .all(|fresh| entry.events.iter().all(|old| !self.reachability_service.is_dag_ancestor_of(fresh.block, old.block)));
-        if entry.sp != sp || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) || !keeps_order {
+        let same_parent = entry.sp == sp;
+        let colors_hold = applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue));
+        if !same_parent || !colors_hold || !keeps_order {
+            // The reclassification counter: only a fallback the color or membership
+            // checks forced counts. A parent move is a normal miss, and an order
+            // guard failure costs a replay without invalidating the colors.
+            #[cfg(feature = "speculative-debugging")]
+            if same_parent
+                && !colors_hold
+                && let Some(counters) = &self.counters
+            {
+                counters.record_rebuilds_by_reclassification(1);
+            }
             return SpeculativeResume { extends: committed, run: events.to_vec() };
         }
         SpeculativeResume { extends: entry.id, run }
+    }
+
+    /// The measurement's committed side: the same current events applied in full over the selected parent's committed state, in a scratch builder whose buffer is pure memory: no id is allocated, nothing reaches the store, the sidecar is never read and nothing publishes. Never runs when the production path itself builds pure committed.
+    #[cfg(feature = "speculative-debugging")]
+    fn shadow_decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>], answered_state: u64) {
+        if self.no_speculative {
+            return;
+        }
+        let tree = &self.store;
+        let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, ctx.virtual_cd.selected_anchor, ctx.k, false);
+        let committed = tree
+            .resolve_anchor(&committed_key)
+            .expect("anchor resolution failed")
+            .expect("the virtual selected parent is a colored chain block, so it is registered");
+        // The scratch id labels the buffer's own records and only has to differ from the id the builder extends: the answered state is exactly the committed one when an empty run fell back, and a shared id would pass the extended state's published records off as missing buffer entries.
+        let scratch = if answered_state == committed { committed.wrapping_add(1) } else { answered_state };
+        let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
+        let mut builder = tree.begin(ctx.k, OpenTree { extends: Some(committed), publishes_at: scratch }, is_ancestor);
+        builder.apply_delta(events.iter().copied(), self.deficit);
+        if let Some(counters) = &self.counters {
+            counters.record_shadow_applied(events.len() as u64);
+        }
     }
 }
 
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for TreeUmcVoter<O, R> {
     fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
         let events = self.zone_events(ctx);
-        let (accepted, minimum) = self.decide(ctx, &events);
+        let (accepted, minimum, _answered_state) = self.decide(ctx, &events);
         let root_minimum = minimum.unwrap_or_else(SignedWork::zero);
 
         debug!(
@@ -190,7 +265,16 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
             events.len()
         );
 
-        VoteResult { root_minimum, accepted, voting_blocks: events.len() as u64 }
+        #[cfg(feature = "speculative-debugging")]
+        self.shadow_decide(ctx, &events, _answered_state);
+
+        VoteResult {
+            root_minimum,
+            accepted,
+            voting_blocks: events.len() as u64,
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+            answered_state: Some(_answered_state),
+        }
     }
 }
 

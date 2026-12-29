@@ -8,6 +8,11 @@ use parking_lot::RwLock;
 
 use crate::processes::dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext};
 
+#[cfg(feature = "baseline-debugging")]
+use crate::processes::dagknight::umc_baseline::BaselineUmcVoter;
+#[cfg(feature = "baseline-debugging")]
+use crate::processes::dagknight::umc_tree::UmcTreeStoreReader;
+
 use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
@@ -98,6 +103,8 @@ pub struct DagknightExecutor<
     pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     pub reachability_service: MTReachabilityService<R>,
     pub counters: Arc<DagknightCounters>,
+    /// Skips the subgroups' speculative states in every vote: the votes that build run pure committed, isolating the incremental layer's contribution; a view the zone already built still answers from the content key with zero applies.
+    pub no_speculative: bool,
 }
 
 #[derive(Clone)]
@@ -242,9 +249,59 @@ impl<
             self.reachability_service.clone(),
             self.umc_tree_store.clone(),
             umc_deficit_work(k, conflict_genesis, &self.headers_store),
-        );
+        )
+        .with_no_speculative(self.no_speculative);
+        #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+        let voter = voter.with_counters(self.counters.clone());
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
         voter.vote(&ctx)
+    }
+
+    /// Baseline UMC voting: the naive from-scratch reference the tree vote is cross-checked against (see the comparison in `select_parent_from_k_colouring`).
+    #[cfg(feature = "baseline-debugging")]
+    fn baseline_umc_voting(
+        &self,
+        conflict_genesis: Hash,
+        subgroup: &[Hash],
+        virtual_cd: &ColoringData,
+        k: KType,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+    ) -> VoteResult {
+        let voter = BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone());
+        let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
+        voter.vote(&ctx)
+    }
+
+    /// Cross-checks the tree vote's own state, leaf by leaf, against the baseline's from-scratch scores: both implement the same ordinary-UMC test, so every leaf of the state the vote answered from must carry the raw score the baseline computes for that blue.
+    #[cfg(feature = "baseline-debugging")]
+    fn check_baseline_leaf_scores(
+        &self,
+        conflict_genesis: Hash,
+        subgroup: &[Hash],
+        virtual_cd: &ColoringData,
+        k: KType,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        answered_state: Option<u64>,
+    ) {
+        let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
+        // The state the vote itself answered from: the id it published at, resolved from a content key, or read off the subgroup's run, so the comparison always names the state that actually answered.
+        let state_id = answered_state.expect("the tree vote names the state it answered from");
+        let mut tree_scores: Vec<(Hash, SignedWork)> = self
+            .umc_tree_store
+            .scores(k, state_id)
+            .expect("leaf scores read failed")
+            .iter()
+            .map(|leaf| (leaf.value, leaf.score))
+            .collect();
+        let mut reference_scores =
+            BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone()).raw_scores(&ctx);
+        tree_scores.sort_by_key(|&(hash, _)| hash);
+        reference_scores.sort_by_key(|&(hash, _)| hash);
+        assert_eq!(
+            tree_scores, reference_scores,
+            "BASELINE vs TREE LEAF SCORE DISAGREEMENT: k={}, conflict_genesis={}, subgroup={}",
+            k, conflict_genesis, subgroup[0]
+        );
     }
 
     /// Common-reference tiebreaking over the compared sides, spanning ranks m and m+1;
@@ -361,10 +418,47 @@ impl<
         // group's NCA, so the anchor is constrained to the agreeing ancestors.
         let virtual_cd = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca), None);
 
-        let vote_result =
-            self.umc_tree_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
+        let vote_result = self.umc_tree_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
 
         self.counters.record_vote_stats(vote_result.voting_blocks);
+
+        // The baseline recomputes the vote from scratch: same ordinary-UMC test,
+        // so the results and every leaf score must agree or one of them is wrong.
+        #[cfg(feature = "baseline-debugging")]
+        {
+            let baseline_result =
+                self.baseline_umc_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
+            self.counters.record_zone_blocks(baseline_result.voting_blocks);
+            if baseline_result.root_minimum != vote_result.root_minimum {
+                panic!(
+                    "BASELINE vs TREE SCORE DISAGREEMENT: k={}, conflict_genesis={:?}, baseline_root_minimum={}, \
+                     tree_root_minimum={}, baseline_accepted={}, tree_accepted={}, voting_blocks={}",
+                    k_to_check,
+                    conflict_genesis,
+                    baseline_result.root_minimum,
+                    vote_result.root_minimum,
+                    baseline_result.accepted,
+                    vote_result.accepted,
+                    vote_result.voting_blocks
+                );
+            }
+            if baseline_result.accepted != vote_result.accepted {
+                self.counters.record_baseline_disagreement(baseline_result.accepted, vote_result.accepted);
+                panic!(
+                    "BASELINE vs TREE ACCEPTANCE DISAGREEMENT: k={}, conflict_genesis={:?}, baseline_root_minimum={}, \
+                     tree_root_minimum={}",
+                    k_to_check, conflict_genesis, baseline_result.root_minimum, vote_result.root_minimum
+                );
+            }
+            self.check_baseline_leaf_scores(
+                conflict_genesis,
+                &group.subgroup,
+                &virtual_cd,
+                k_to_check,
+                conflict_zone_manager,
+                vote_result.answered_state,
+            );
+        }
 
         vote_result.accepted
     }
@@ -681,6 +775,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
@@ -883,6 +978,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
@@ -961,6 +1057,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
 
@@ -1077,6 +1174,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
 
@@ -1127,6 +1225,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
 
@@ -1211,6 +1310,7 @@ mod tests {
                 reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
                 relations_store: Arc::new(RwLock::new(relations_store)),
                 counters: Arc::new(DagknightCounters::new()),
+                no_speculative: false,
                 umc_tree_store: tree_store,
             };
             Self { executor, genesis, side1, side2, _db_lifetime: db_lifetime }
